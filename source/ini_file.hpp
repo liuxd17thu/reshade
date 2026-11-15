@@ -37,6 +37,16 @@ namespace reshade
 		const std::filesystem::path &path() const { return _path; }
 
 		/// <summary>
+		/// Replaces all contents, including removed keys, without changing the destination path.
+		/// </summary>
+		void copy_contents_from(const ini_file &source)
+		{
+			_sections = source._sections;
+			_modified = true;
+			_modified_at = std::filesystem::file_time_type::clock::now();
+		}
+
+		/// <summary>
 		/// Import <paramref name="lines"/> text and parse <paramref name="data"/>.
 		/// </summary>
 		bool import_section(const std::vector<std::string> &lines, std::unordered_map<std::string, std::vector<std::string>> &data);
@@ -175,6 +185,8 @@ namespace reshade
 				_sections.insert(std::pair(section, data));
 			else
 				it->second = data;
+			_modified = true;
+			_modified_at = std::filesystem::file_time_type::clock::now();
 		}
 		/// <summary>
 		/// Sets the value of the specified <paramref name="section"/> and <paramref name="key"/> to a new <paramref name="value"/>.

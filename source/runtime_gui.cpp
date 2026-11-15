@@ -302,8 +302,73 @@ void reshade::runtime::build_font_atlas()
 	_rebuild_font_atlas = false;
 }
 
+bool reshade::runtime::set_auto_save_preset(bool enabled)
+{
+	if (enabled == _auto_save_preset)
+		return true;
+
+	if (!enabled)
+	{
+		// Snapshot before flushing, so even a failed write cannot lose the accepted edits.
+		auto preset = std::make_unique<ini_file>(_current_preset_path);
+		preset->copy_contents_from(current_preset());
+		_working_preset = std::move(preset);
+		_auto_save_preset = false;
+		_preset_save_successful = ini_file::flush_cache(_current_preset_path);
+		_preset_is_modified |= !_preset_save_successful;
+		return _preset_save_successful;
+	}
+
+	// Do not publish private edits to the shared cache unless the write succeeds.
+	ini_file output(_current_preset_path);
+	output.copy_contents_from(current_preset());
+	if (!(_preset_save_successful = output.save()))
+	{
+		_preset_is_modified = true;
+		return false;
+	}
+	ini_file::load_cache(_current_preset_path).copy_contents_from(output);
+	_working_preset.reset();
+	_auto_save_preset = true;
+	_preset_is_modified = false;
+	return true;
+}
+
+bool reshade::runtime::commit_current_preset(bool clean)
+{
+	assert(!is_loading() && !_is_in_preset_transition);
+	ini_file output(_current_preset_path);
+	output.copy_contents_from(current_preset());
+	if (clean)
+	{
+		if (_aurora_feature == 4)
+			aurora4_clean_preset(output);
+		else
+			output.clear();
+		save_current_preset(output);
+	}
+	if (!(_preset_save_successful = output.save()))
+	{
+		_preset_is_modified = true;
+		return false;
+	}
+	current_preset().copy_contents_from(output);
+	if (_working_preset)
+		if (ini_file *cached = ini_file::find_cache(_current_preset_path))
+			cached->copy_contents_from(output);
+	_preset_is_modified = false;
+	return true;
+}
+
 void reshade::runtime::load_config_gui(const ini_file &config)
 {
+	bool auto_save = _auto_save_preset;
+	config.get("OVERLAY", "AutoSavePreset", auto_save);
+	if (_is_initialized)
+		set_auto_save_preset(auto_save);
+	else
+		_auto_save_preset = auto_save;
+
 	if (_input_gamepad != nullptr)
 		_imgui_context->IO.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
 	else
@@ -419,6 +484,7 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 }
 void reshade::runtime::save_config_gui(ini_file &config) const
 {
+	config.set("OVERLAY", "AutoSavePreset", _auto_save_preset);
 	config.set("INPUT", "KeyOverlay", _overlay_key_data);
 	config.set("INPUT", "KeyFPS", _fps_key_data);
 	config.set("INPUT", "KeyFrametime", _frametime_key_data);
@@ -1868,17 +1934,15 @@ void reshade::runtime::draw_gui_home()
 		ImGui::BeginDisabled(_performance_mode || _is_in_preset_transition);
 
 		const bool was_auto_save_preset = _auto_save_preset;
+		bool auto_save_preset = _auto_save_preset;
 
 		if (imgui::toggle_button(
 				(was_auto_save_preset ? _("Auto Save on") : _("Auto Save")) + "###auto_save",
-				_auto_save_preset,
+				auto_save_preset,
 				button_width - (button_spacing + button_height) * (was_auto_save_preset ? 3 : 4)))
 		{
-			if (!was_auto_save_preset)
-				save_current_preset();
+			set_auto_save_preset(auto_save_preset);
 			save_config();
-
-			_preset_is_modified = false;
 		}
 
 		ImGui::SetItemTooltip(_("Save current preset automatically on every modification."));
@@ -1890,9 +1954,7 @@ void reshade::runtime::draw_gui_home()
 
 			if (imgui::confirm_button(ICON_FK_UNDO, button_height, _("Do you really want to reset all effects?")))
 			{
-				if (!_auto_save_preset)
-					ini_file::clear_cache(_current_preset_path);
-				reload_preset = true;
+				reload_preset = read_preset(_current_preset_path);
 			}
 
 			ImGui::SetItemTooltip(_("Reset all effects to those of the current preset."));
@@ -1907,20 +1969,7 @@ void reshade::runtime::draw_gui_home()
 		const auto button_height2 = (_aurora_feature == 4) ? (2 * button_height + _imgui_context->Style.ItemSpacing.y) : button_height;
 		if (ImGui::ButtonEx(ICON_FK_FLOPPY, ImVec2(button_height, button_height2), ImGuiButtonFlags_NoNavFocus))
 		{
-			if (save_and_clean_preset)
-			{
-				if (_aurora_feature == 4)
-				{
-					auto &preset = ini_file::load_cache(_current_preset_path);
-					aurora4_clean_preset(preset);
-				}
-				else
-					ini_file::load_cache(_current_preset_path).clear();
-			}
-			save_current_preset();
-			ini_file::flush_cache(_current_preset_path);
-
-			_preset_is_modified = false;
+			commit_current_preset(save_and_clean_preset);
 		}
 
 		ImGui::SetItemTooltip(save_and_clean_preset ?
@@ -1985,9 +2034,7 @@ void reshade::runtime::draw_gui_home()
 			// Check that this is actually a valid preset file
 			if (ini_file::load_cache(_file_selection_path).has({}, "Techniques"))
 			{
-				reload_preset = true;
-				ini_file::clear_cache(_current_preset_path);
-				_current_preset_path = _file_selection_path;
+				reload_preset = read_preset(_file_selection_path);
 			}
 			else
 			{
@@ -2027,15 +2074,9 @@ void reshade::runtime::draw_gui_home()
 					{
 						if (_inherit_current_preset)
 						{
-							ini_file::clear_cache(_current_preset_path);
-							// Save inactive techniques as well.
-							if (!std::filesystem::copy_file(_current_preset_path, new_preset_path, ec))
-							{
-								log::message(log::level::error, "Failed to copy preset template '%s' to '%s' with error code %d!", _template_preset_path.u8string().c_str(), new_preset_path.u8string().c_str(), ec.value());
-							}
-							_current_preset_path = new_preset_path;
-							save_current_preset();
-							ini_file::flush_cache(new_preset_path);
+							ini_file inherited(new_preset_path);
+							inherited.copy_contents_from(current_preset());
+							reload_preset = inherited.save();
 						}
 						else if (!_template_preset_path.empty() && !std::filesystem::copy_file(_template_preset_path, new_preset_path, std::filesystem::copy_options::overwrite_existing, ec))
 						{
@@ -2047,7 +2088,7 @@ void reshade::runtime::draw_gui_home()
 				if (reload_preset)
 				{
 					ImGui::CloseCurrentPopup();
-					_current_preset_path = new_preset_path;
+					reload_preset = read_preset(new_preset_path);
 				}
 				else
 				{
@@ -2279,10 +2320,7 @@ void reshade::runtime::draw_gui_home()
 
 			reorder_techniques(std::move(technique_indices));
 
-			if (_auto_save_preset)
-				save_current_preset();
-			else
-				_preset_is_modified = true;
+			save_current_preset();
 		}
 		ImGui::SetItemTooltip(_("Active to top"));
 		ImGui::EndDisabled();
@@ -2404,8 +2442,6 @@ void reshade::runtime::draw_gui_home()
 					// otherwise silently revert this toggle (e.g. when an add-on renders effects on further
 					// render targets and therefore requires additional effect permutations to be compiled).
 					save_current_preset();
-					if (!_auto_save_preset)
-						_preset_is_modified = true;
 				}
 			}
 			ImGui::PopStyleColor(3);
@@ -2459,15 +2495,11 @@ void reshade::runtime::draw_gui_home()
 
 		if (ImGui::Button((ICON_FK_REFRESH " " + _("Reload").data).c_str(), ImVec2(-button_width, 0)))
 		{
-			std::filesystem::path backup_current_path = _current_preset_path;
-			load_config(); // Reload configuration too
-			_current_preset_path = std::move(backup_current_path);
+			load_config(); // Reload configuration too, retaining the active preset path
 
 			if (!_no_effect_cache && (_imgui_context->IO.KeyCtrl || _imgui_context->IO.KeyShift))
 				clear_effect_cache();
-			if (_ui_bind_support)
-				ini_file::clear_cache(_current_preset_path);
-			reload_effects();
+			reload_current_preset();
 		}
 
 		ImGui::SetItemTooltip(_("Reload all effects (can hold 'Ctrl' while clicking to clear the effect cache before loading)."));
@@ -4193,7 +4225,7 @@ void reshade::runtime::draw_variable_editor()
 		if (_preset_section_editing == effect_index)
 		{
 			ImGui::Spacing();
-			ini_file &preset = ini_file::load_cache(_current_preset_path);
+			ini_file &preset = current_preset();
 			std::unordered_map<std::string, std::vector<std::string>> section {};
 			if (!preset_section_modified)
 			{
@@ -4206,12 +4238,10 @@ void reshade::runtime::draw_variable_editor()
 					{
 						std::string dat;
 						if (preset.get(raw_effect_name, bind.first, dat))
-							preset.set(effect_name, bind.first, dat);
-						preset.get(raw_effect_name, "PreprocessorDefinitions", dat);
-						preset.set(effect_name, "PreprocessorDefinitions", dat);
+							section[bind.first] = { dat };
+						preset.get(raw_effect_name, "PreprocessorDefinitions", section["PreprocessorDefinitions"]);
 					}
 				}
-				preset.get(effect_name, section);
 				preset.export_section(section, preset_section_text);
 			}
 
@@ -4260,12 +4290,12 @@ void reshade::runtime::draw_variable_editor()
 				{
 					if (section.count(bind.first)) // base flair <- Section Text
 					{
+						bind.second.second = section.at(bind.first).empty() ? "" : section.at(bind.first)[0];
 						if (raw_effect_name != effect_name) // flair?
 						{
 							preset.set(raw_effect_name, bind.first, section.at(bind.first));
 							section.erase(bind.first);
 						}
-						bind.second.second = section.at(bind.first)[0];
 					}
 				}
 
@@ -4275,7 +4305,8 @@ void reshade::runtime::draw_variable_editor()
 				preset.get(raw_effect_name, "PreprocessorDefinitions", _preset_preprocessor_definitions[raw_effect_name]);
 				reload_effect(_preset_section_editing);
 
-				_preset_is_modified = (!_auto_save_preset) && preset_section_modified;
+				if (preset_section_modified)
+					mark_preset_modified();
 				preset_section_modified = false;
 				_preset_section_editing = std::numeric_limits<size_t>::max();
 			}
@@ -4310,7 +4341,7 @@ void reshade::runtime::draw_variable_editor()
 			{
 				preset_section_modified = false;
 
-				auto &preset = ini_file::load_cache(_current_preset_path);
+				auto &preset = current_preset();
 				auto origin_preset = ini_file(_current_preset_path);
 				std::unordered_map<std::string, std::vector<std::string>> section;
 				origin_preset.get(effect_name, section);
@@ -4338,12 +4369,8 @@ void reshade::runtime::draw_variable_editor()
 			for (uniform &variable_it : effect.uniforms)
 				if (variable_it.special == special_uniform::none && !variable_it.annotation_as_uint("noreset"))
 				{
-					if (_ui_bind_support && !variable_it.annotation_as_string("ui_bind").empty())
-					{
-						reset_uniform_value(variable_it, effect.definition_bindings[variable_it.name].second);
-					}
-					else
-						reset_uniform_value(variable_it);
+					reset_uniform_value(variable_it);
+					save_uniform_edit(variable_it, false);
 				}
 
 			// Reset all preprocessor definitions
@@ -4372,10 +4399,7 @@ void reshade::runtime::draw_variable_editor()
 				force_reload_effect = true;
 			}
 
-			if (_auto_save_preset)
-				save_current_preset();
-			else
-				_preset_is_modified = true;
+			save_current_preset();
 		}
 		ImGui::EndGroup();
 #ifdef AURORA_PRO
@@ -4462,20 +4486,11 @@ void reshade::runtime::draw_variable_editor()
 									if (variable_it.special == special_uniform::none && !variable_it.annotation_as_uint("noreset") &&
 										variable_it.annotation_as_string("ui_category") == category)
 									{
-										if (_ui_bind_support && effect.definition_bindings.count(variable.name))
-										{
-											reset_uniform_value(variable, effect.definition_bindings[variable.name].second);
-											_uniform_binding_updated = effect_index;
-											force_reload_effect = true;
-										}
-										else
-											reset_uniform_value(variable_it);
+										reset_uniform_value(variable_it);
+										save_uniform_edit(variable_it, false);
 									}
 
-								if (_auto_save_preset)
-									save_current_preset();
-								else
-									_preset_is_modified = true;
+								save_current_preset();
 							}
 
 							ImGui::EndPopup();
@@ -4625,11 +4640,6 @@ void reshade::runtime::draw_variable_editor()
 						if (modified)
 						{
 							set_uniform_value(variable, value.as_uint, variable.type.components());
-							if (_ui_bind_support && effect.definition_bindings.count(variable.name))
-							{
-								effect.definition_bindings[variable.name].second = value.as_uint[0] != 0 ? "1" : "0";
-								_uniform_binding_updated = effect_index;
-							}
 						}
 					}
 					break;
@@ -4665,11 +4675,6 @@ void reshade::runtime::draw_variable_editor()
 						if (modified)
 						{
 							set_uniform_value(variable, value.as_int, variable.type.components());
-							if (_ui_bind_support && effect.definition_bindings.count(variable.name))
-							{
-								effect.definition_bindings[variable.name].second = std::to_string(value.as_int[0]);
-								_uniform_binding_updated = effect_index;
-							}
 						}
 					}
 					break;
@@ -4708,28 +4713,10 @@ void reshade::runtime::draw_variable_editor()
 						if (modified)
 						{
 							set_uniform_value(variable, value.as_float, variable.type.components());
-							if (_ui_bind_support && effect.definition_bindings.count(variable.name))
-							{
-								std::stringstream tmp;
-								tmp.precision(precision_format[2] - '0');
-								tmp << value.as_float[0];
-								effect.definition_bindings[variable.name].second = tmp.str();
-								_uniform_binding_updated = effect_index;
-							}
 						}
 					}
 					break;
 				}
-				std::vector<std::pair<std::string, std::string>> *pp_scope = nullptr;
-				std::vector<std::pair<std::string, std::string>>::iterator pp_it;
-				if (modified && _ui_bind_support && effect.definition_bindings.count(variable.name))
-				{
-					if (get_preprocessor_definition(effect.source_file.filename().u8string(), effect.definition_bindings[variable.name].first, 0b001, pp_scope, pp_it))
-						pp_it->second = effect.definition_bindings[variable.name].second;
-					else
-						_preset_preprocessor_definitions[effect.source_file.filename().u8string()].push_back(effect.definition_bindings[variable.name]);
-				}
-
 				ImGui::EndDisabled();
 
 				// Display tooltip
@@ -4769,7 +4756,8 @@ void reshade::runtime::draw_variable_editor()
 					modified = true;
 					if (_ui_bind_support && effect.definition_bindings.count(variable.name))
 					{
-						reset_uniform_value(variable, effect.definition_bindings[variable.name].second);
+						reset_uniform_value(variable);
+						save_uniform_edit(variable, false);
 						_uniform_binding_updated = effect_index;
 						force_reload_effect = true;
 					}
@@ -4789,7 +4777,8 @@ void reshade::runtime::draw_variable_editor()
 					modified = true;
 					if (_ui_bind_support && effect.definition_bindings.count(variable.name))
 					{
-						reset_uniform_value(variable, effect.definition_bindings[variable.name].second);
+						reset_uniform_value(variable);
+						save_uniform_edit(variable, false);
 						_uniform_binding_updated = effect_index;
 						force_reload_effect = true;
 					}
@@ -4809,12 +4798,8 @@ void reshade::runtime::draw_variable_editor()
 			// A value has changed, so save the current preset
 			if (modified && !variable.annotation_as_uint("nosave"))
 			{
-				if (_aurora_feature == 4 && _current_flair != ":" && !effect.flair_touched)
-					effect.flair_touched = true;
-
+				save_uniform_edit(variable, false);
 				save_current_preset();
-				if (!_auto_save_preset)
-					_preset_is_modified = true;
 			}
 		}
 
@@ -4893,7 +4878,7 @@ void reshade::runtime::draw_variable_editor()
 								modified_definition = effect_definitions.end() - 1;
 							}
 						}
-						_preset_is_modified = true;
+						mark_preset_modified();
 					}
 					if (ui_bind_managed)
 						ImGui::EndDisabled();
@@ -4950,9 +4935,9 @@ void reshade::runtime::draw_variable_editor()
 
 		if (force_reload_effect)
 		{
+			current_preset().set(raw_effect_name, "PreprocessorDefinitions", effect_definitions);
+			mark_preset_modified();
 			save_current_preset();
-
-			// _preset_is_modified = false;
 
 			const bool reload_successful_before = _last_reload_successful;
 
@@ -4969,7 +4954,7 @@ void reshade::runtime::draw_variable_editor()
 
 					// Update preset again now, so that the removed preprocessor definition does not reappear on a reload
 					// The preset is actually loaded again next frame to update the technique status (see 'update_effects'), so cannot use 'save_current_preset' here
-					ini_file::load_cache(_current_preset_path).set(raw_effect_name, "PreprocessorDefinitions", effect_definitions);
+					current_preset().set(raw_effect_name, "PreprocessorDefinitions", effect_definitions);
 				}
 			}
 
@@ -5327,7 +5312,7 @@ void reshade::runtime::draw_technique_editor()
 				// Check if maybe removable: no technique of the same effect is enabled, has a group or a shortcut key
 				if (_aurora_feature != 3 || effect.dup_id.empty())
 				{
-					bool force_removable = ini_file::load_cache(_current_preset_path).has(effect.source_file.filename().u8string());
+					bool force_removable = current_preset().has(effect.source_file.filename().u8string());
 					bool removable = force_removable;
 					for (const auto &t : _techniques)
 					{
@@ -5376,10 +5361,7 @@ void reshade::runtime::draw_technique_editor()
 				if (_input != nullptr && !force_enabled &&
 					imgui::key_input_box("##toggle_key", tech.toggle_key_data, *_input))
 				{
-					if (_auto_save_preset)
-						save_current_preset();
-					else
-						_preset_is_modified = true;
+					save_current_preset();
 				}
 
 				if (ImGui::Button(ICON_FK_REFRESH "##reload_effect", ImVec2(18.0f * ImGui::GetFontSize(), 0)))
@@ -5398,10 +5380,7 @@ void reshade::runtime::draw_technique_editor()
 					technique_indices.erase(technique_indices.begin() + 1 + index);
 					reorder_techniques(std::move(technique_indices));
 
-					if (_auto_save_preset)
-						save_current_preset();
-					else
-						_preset_is_modified = true;
+					save_current_preset();
 
 					ImGui::CloseCurrentPopup();
 				}
@@ -5412,10 +5391,7 @@ void reshade::runtime::draw_technique_editor()
 					technique_indices.erase(technique_indices.begin() + index);
 					reorder_techniques(std::move(technique_indices));
 
-					if (_auto_save_preset)
-						save_current_preset();
-					else
-						_preset_is_modified = true;
+					save_current_preset();
 
 					ImGui::CloseCurrentPopup();
 				}
@@ -5480,7 +5456,7 @@ void reshade::runtime::draw_technique_editor()
 						const auto &undirect_flair = _target_flair.substr(1);
 						if (flair_selected && _current_flair != undirect_flair)
 						{
-							auto &preset = ini_file::load_cache(_current_preset_path);
+							auto &preset = current_preset();
 							const auto &raw_effect_name = effect.source_file.filename().u8string();
 							auto current_effect_name = raw_effect_name + ((_current_flair == ":" || _current_flair == "") ? "" : ("|" + _current_flair));
 							auto target_effect_name = raw_effect_name + ((undirect_flair == ":" || undirect_flair == "") ? "" : ("|" + undirect_flair));
@@ -5498,8 +5474,7 @@ void reshade::runtime::draw_technique_editor()
 							}
 							_target_flair = _current_flair;
 							reload_effect(tech.effect_index);
-							if (!_auto_save_preset)
-								_preset_is_modified = true;
+							mark_preset_modified();
 							ImGui::CloseCurrentPopup();
 						}
 #endif
@@ -5509,8 +5484,9 @@ void reshade::runtime::draw_technique_editor()
 						if (ImGui::Button(_("Remove variation"), ImVec2(18.0f * ImGui::GetFontSize(), 0)))
 						{
 							_effects[tech.effect_index].flair_touched = false;
-							auto &preset = ini_file::load_cache(_current_preset_path);
+							auto &preset = current_preset();
 							preset.remove_section(_effects[tech.effect_index].source_file.filename().u8string() + "|" + _current_flair);
+							mark_preset_modified();
 							load_current_preset();
 							ImGui::CloseCurrentPopup();
 						}
@@ -5533,7 +5509,7 @@ void reshade::runtime::draw_technique_editor()
 					if (!effect.preprocessed)
 					{
 						// Force preprocessor to run to update included files
-						load_effect(effect.source_file, ini_file::load_cache(_current_preset_path), tech.effect_index, 0, true, true);
+						load_effect(effect.source_file, current_preset(), tech.effect_index, 0, true, true);
 					}
 
 					if (!effect.included_files.empty())
@@ -5604,11 +5580,7 @@ void reshade::runtime::draw_technique_editor()
 
 			if (modified)
 			{
-				// AuroraShade "saves" current preset everytime,
-				// but only flush to disk when auto save is enabled or save button is clicked.
 				save_current_preset();
-				if(!_auto_save_preset)
-					_preset_is_modified = true;
 			}
 		}
 	}
@@ -5619,7 +5591,7 @@ void reshade::runtime::draw_technique_editor()
 		const effect &effect = _effects[remove_preset_section];
 		const std::string raw_effect_name = effect.source_file.filename().u8string();
 
-		ini_file &preset = ini_file::load_cache(_current_preset_path);
+		ini_file &preset = current_preset();
 
 		// Remove the section of the effect itself and all of its variation sections (in GShade 4 mode there is one per preset variation, including stale ones)
 		// Note that sections of duplicates in GShade 3 mode ('<name>.fx+<id>') are not touched, they are removed with the duplicate button instead
@@ -5680,7 +5652,7 @@ void reshade::runtime::draw_technique_editor()
 				// dup_effect.dup_id = std::move(make_dup_name);
 				_effects.emplace_back(dup_effect);
 				_reload_remaining_effects = 1;
-				load_effect(dup_effect.source_file, ini_file::load_cache(_current_preset_path), _effects.size() - 1, 0, true, true);
+				load_effect(dup_effect.source_file, current_preset(), _effects.size() - 1, 0, true, true);
 				_effects.back().dup_id = make_dup_name;
 #if RESHADE_ADDON
 				invoke_addon_event<addon_event::reshade_reloaded_effects>(this);
@@ -5690,7 +5662,7 @@ void reshade::runtime::draw_technique_editor()
 		// Remove effect duplication
 		if (remove_effect_dup < size)
 		{
-			ini_file &preset = ini_file::load_cache(_current_preset_path);
+			ini_file &preset = current_preset();
 			const std::string name = _effects[remove_effect_dup].source_file.filename().u8string()
 				+ build_postfix(_effects[remove_effect_dup], _aurora_feature);
 			preset.remove_section(name);
@@ -5709,13 +5681,24 @@ void reshade::runtime::draw_technique_editor()
 				if (tech.effect_index > remove_effect_dup)
 					tech.effect_index -= 1;
 			_effects.erase(_effects.begin() + remove_effect_dup);
+			for (size_t index = remove_effect_dup; index < _effects.size(); ++index)
+				for (uniform &variable : _effects[index].uniforms)
+					variable.effect_index = index;
+			for (auto it = _reload_required_effects.begin(); it != _reload_required_effects.end();)
+			{
+				if (it->first == remove_effect_dup)
+					it = _reload_required_effects.erase(it);
+				else
+				{
+					if (it->first > remove_effect_dup && it->first != std::numeric_limits<size_t>::max())
+						--it->first;
+					++it;
+				}
+			}
 		}
 		if (make_effect_dup < size || remove_effect_dup < size)
 		{
-			if (_auto_save_preset)
-				save_current_preset();
-			else
-				_preset_is_modified = true;
+			save_current_preset();
 			make_effect_dup = std::numeric_limits<size_t>::max();
 			remove_effect_dup = std::numeric_limits<size_t>::max();
 		}
@@ -5767,10 +5750,7 @@ void reshade::runtime::draw_technique_editor()
 			reorder_techniques(std::move(technique_indices));
 			_selected_technique = hovered_technique_index;
 
-			if (_auto_save_preset)
-				save_current_preset();
-			else
-				_preset_is_modified = true;
+			save_current_preset();
 		}
 	}
 	else

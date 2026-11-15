@@ -182,6 +182,12 @@ namespace reshade
 		bool check_preset_feature(int feature) const;
 
 		void load_current_preset();
+		class ini_file &current_preset() const;
+		bool read_preset(const std::filesystem::path &path);
+		void reload_current_preset();
+		void mark_preset_modified() const;
+		void write_uniform_to_preset(class ini_file &preset, const effect &effect, const uniform &variable) const;
+		void save_uniform_edit(uniform &variable, bool queue_reload = true);
 		void save_current_preset(class ini_file &preset) const;
 		void aurora4_clean_preset(class ini_file &preset);
 		void detach_current_flair() const;
@@ -222,7 +228,6 @@ namespace reshade
 
 		void prune_uniform_bindings(effect &effect);
 		void reset_uniform_value(uniform &variable);
-		void reset_uniform_value(uniform &variable, std::string &ui_bind);
 
 		void get_uniform_value_data(const uniform &variable, uint8_t *data, size_t size, size_t base_index) const;
 		template <typename T>
@@ -270,8 +275,7 @@ namespace reshade
 		bool _is_initialized = false;
 		bool _preset_is_incomplete = false;
 		bool _preset_save_successful = true;
-		bool _auto_save_preset = true;
-		bool _preset_is_modified = false;
+		mutable bool _preset_is_modified = false;
 		std::filesystem::path _config_path;
 
 		bool _ignore_shortcuts = false;
@@ -401,6 +405,9 @@ namespace reshade
 		unsigned int _preset_transition_duration = 0;
 		std::filesystem::path _startup_preset_path;
 		std::filesystem::path _current_preset_path;
+		// Isolated from the process-wide cache when automatic saving is disabled.
+		std::unique_ptr<class ini_file> _working_preset;
+		std::filesystem::path _pending_preset_path;
 
 		bool _is_in_preset_transition = false;
 		std::chrono::high_resolution_clock::time_point _last_preset_switching_time;
@@ -414,6 +421,9 @@ namespace reshade
 		#pragma endregion
 
 #if RESHADE_GUI
+		bool set_auto_save_preset(bool enabled);
+		bool commit_current_preset(bool clean);
+		bool _auto_save_preset = true;
 		void init_gui();
 		bool init_gui_vr();
 		void deinit_gui();

@@ -352,6 +352,10 @@ reshade::runtime::runtime(api::swapchain *swapchain, api::command_queue *graphic
 	resolve_path(_config_path, ec);
 
 	load_config();
+#if RESHADE_GUI
+	if (!_auto_save_preset)
+#endif
+		_working_preset = std::make_unique<ini_file>(_current_preset_path);
 
 	fpng::fpng_init();
 }
@@ -831,10 +835,8 @@ void reshade::runtime::on_present()
 								break;
 							}
 
-							if (_auto_save_preset)
-								save_current_preset();
-							else
-								_preset_is_modified = true;
+							save_uniform_edit(variable);
+							save_current_preset();
 						}
 					}
 				}
@@ -848,16 +850,13 @@ void reshade::runtime::on_present()
 						else
 							disable_technique(tech);
 
-						if (_auto_save_preset)
-							save_current_preset();
-						else
-							_preset_is_modified = true;
+						save_current_preset();
 					}
 				}
 			}
 
 			if (_input->is_key_pressed(_reload_key_data, _force_shortcut_modifiers))
-				reload_effects();
+				reload_current_preset();
 
 			if (const bool reversed = _input->is_key_pressed(_prev_preset_key_data, _force_shortcut_modifiers);
 				reversed || _input->is_key_pressed(_next_preset_key_data, _force_shortcut_modifiers))
@@ -963,11 +962,8 @@ void reshade::runtime::on_present()
 		_input_gamepad->next_frame();
 
 	// Save modified INI files
-	if (_auto_save_preset)
-		if (!ini_file::flush_cache())
-			_preset_save_successful = false;
-		else
-			_preset_is_modified = false;
+	if (!ini_file::flush_cache())
+		_preset_save_successful = false;
 
 #if RESHADE_ADDON == 1
 	// Detect high network traffic
@@ -1007,6 +1003,7 @@ void reshade::runtime::on_present()
 
 void reshade::runtime::load_config()
 {
+	const std::filesystem::path active_preset_path = _current_preset_path;
 	const ini_file &config = ini_file::load_cache(_config_path);
 
 	if (config.get("INPUT", "GamepadNavigation"))
@@ -1050,8 +1047,6 @@ void reshade::runtime::load_config()
 	config_get("GENERAL", "AuroraFeature", _aurora_feature);
 	config_get("GENERAL", "AuroraAutoFeature", _aurora_auto_feature);
 	config.get("GENERAL", "SimplifiedSorting", _simplified_sorting);
-	// Keep the existing key for compatibility, even without an overlay.
-	config.get("OVERLAY", "AutoSavePreset", _auto_save_preset);
 
 	// Fall back to temp directory if cache path does not exist
 	std::error_code ec;
@@ -1101,6 +1096,8 @@ void reshade::runtime::load_config()
 	config_get("SCREENSHOT", "PostSaveCommandWorkingDirectory", _screenshot_post_save_command_working_directory);
 	config_get("SCREENSHOT", "PostSaveCommandHideWindow", _screenshot_post_save_command_hide_window);
 
+	if (_is_initialized)
+		_current_preset_path = active_preset_path;
 #if RESHADE_GUI
 	load_config_gui(config);
 #endif
@@ -1139,7 +1136,6 @@ void reshade::runtime::save_config() const
 	config.set("GENERAL", "AuroraFeature", _aurora_feature);
 	config.set("GENERAL", "AuroraAutoFeature", _aurora_auto_feature);
 	config.set("GENERAL", "SimplifiedSorting", _simplified_sorting);
-	config.set("OVERLAY", "AutoSavePreset", _auto_save_preset);
 
 	std::vector<unsigned int> preset_key_data;
 	std::vector<std::filesystem::path> preset_shortcut_paths;
@@ -1219,12 +1215,166 @@ bool reshade::runtime::check_preset_feature(int feature) const
 	return ret;
 }
 
+reshade::ini_file &reshade::runtime::current_preset() const
+{
+	return _working_preset ? *_working_preset : ini_file::load_cache(_current_preset_path);
+}
+
+void reshade::runtime::mark_preset_modified() const
+{
+	if (_working_preset)
+		_preset_is_modified = true;
+}
+
+bool reshade::runtime::read_preset(const std::filesystem::path &path)
+{
+	// Compilation workers retain references to the preset and its definitions.
+	assert(!is_loading() || _reload_remaining_effects == 0);
+	for (std::thread &thread : _worker_threads)
+		if (thread.joinable())
+			thread.join();
+	_worker_threads.clear();
+
+	if (!_working_preset && ini_file::find_cache(_current_preset_path) && !ini_file::flush_cache(_current_preset_path))
+	{
+		_preset_save_successful = false;
+		return false;
+	}
+
+	auto preset = std::make_unique<ini_file>(path);
+	std::error_code ec;
+	if (std::filesystem::exists(path, ec) && !preset->load())
+		return false;
+
+	_current_preset_path = path;
+	_pending_preset_path.clear();
+#if RESHADE_GUI
+	if (_auto_save_preset)
+	{
+		ini_file::clear_cache(path);
+		_working_preset.reset();
+	}
+	else
+#endif
+		_working_preset = std::move(preset);
+
+	// Old bindings must never override definitions from the newly read file.
+	for (effect &effect : _effects)
+		effect.definition_bindings.clear();
+	_reload_required_effects.clear();
+	_current_flair.clear();
+	_preset_is_modified = false;
+	_preset_save_successful = true;
+	return true;
+}
+
+void reshade::runtime::reload_current_preset()
+{
+	if (is_loading())
+	{
+		_pending_preset_path = _current_preset_path;
+		return;
+	}
+	if (read_preset(_current_preset_path))
+	{
+		_is_in_preset_transition = false;
+		reload_effects();
+	}
+}
+
+void reshade::runtime::save_uniform_edit(uniform &variable, bool queue_reload)
+{
+	if (variable.special != special_uniform::none || variable.annotation_as_uint("nosave"))
+		return;
+
+	effect &effect = _effects[variable.effect_index];
+	if (_aurora_feature == 4 && _current_flair != ":")
+		effect.flair_touched = true;
+
+	ini_file &preset = current_preset();
+	write_uniform_to_preset(preset, effect, variable);
+	mark_preset_modified();
+
+	const std::string definition(variable.annotation_as_string("ui_bind"));
+	if (!_ui_bind_support || definition.empty())
+		return;
+
+	reshadefx::constant value;
+	std::string text;
+	switch (variable.type.base)
+	{
+	case reshadefx::type::t_bool:
+		get_uniform_value(variable, value.as_uint);
+		text = value.as_uint[0] ? "1" : "0";
+		break;
+	case reshadefx::type::t_int:
+		get_uniform_value(variable, value.as_int);
+		text = std::to_string(value.as_int[0]);
+		break;
+	case reshadefx::type::t_uint:
+		get_uniform_value(variable, value.as_uint);
+		text = std::to_string(value.as_uint[0]);
+		break;
+	case reshadefx::type::t_float:
+		get_uniform_value(variable, value.as_float);
+		text = std::to_string(value.as_float[0]);
+		break;
+	default:
+		return;
+	}
+
+	const std::string raw_effect_name = effect.source_file.filename().u8string();
+	auto &definitions = _preset_preprocessor_definitions[raw_effect_name];
+	const auto it = std::find_if(definitions.begin(), definitions.end(),
+		[&definition](const auto &entry) { return entry.first == definition; });
+	const bool changed = it == definitions.end() || it->second != text;
+	if (it == definitions.end())
+		definitions.emplace_back(definition, text);
+	else
+		it->second = text;
+	preset.set(raw_effect_name, "PreprocessorDefinitions", definitions);
+
+	// Clones share effect-scoped macros, so update their bindings before queuing a recompile.
+	for (size_t index = 0; index < _effects.size(); ++index)
+	{
+		auto &related = _effects[index];
+		if (related.source_file != effect.source_file)
+			continue;
+		for (uniform &bound : related.uniforms)
+			if (bound.annotation_as_string("ui_bind") == definition)
+			{
+				related.definition_bindings[bound.name] = { definition, text };
+				if (&bound != &variable)
+				{
+					switch (bound.type.base)
+					{
+					case reshadefx::type::t_float: set_uniform_value(bound, std::strtof(text.c_str(), nullptr)); break;
+					case reshadefx::type::t_int: set_uniform_value(bound, static_cast<int32_t>(std::strtol(text.c_str(), nullptr, 10))); break;
+					default: set_uniform_value(bound, static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 10))); break;
+					}
+					write_uniform_to_preset(preset, related, bound);
+				}
+			}
+		if (!changed)
+			continue;
+#if RESHADE_GUI
+		if (!queue_reload && index == variable.effect_index)
+		{
+			_uniform_binding_updated = index;
+			continue;
+		}
+#endif
+		const auto request = std::make_pair(index, size_t(0));
+		if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+			_reload_required_effects.push_back(request);
+	}
+}
+
 void reshade::runtime::load_current_preset()
 {
 	_preset_is_incomplete = false;
-	_preset_save_successful = true;
 
- 	const ini_file &preset = ini_file::load_cache(_current_preset_path);
+	const ini_file &preset = current_preset();
 
 	std::vector<std::string> technique_list;
 	preset.get({}, "Techniques", technique_list);
@@ -1271,8 +1421,10 @@ void reshade::runtime::load_current_preset()
 
 	if (_aurora_auto_feature)
 		_aurora_feature = preset_classify;
+#if RESHADE_GUI
 	else if (preset_classify != 1 && _aurora_feature != preset_classify)
-		_auto_save_preset = false;
+		set_auto_save_preset(false);
+#endif
 
 	bool aurora3_reload = false;
 	if (_aurora_feature == 3)
@@ -1305,7 +1457,7 @@ void reshade::runtime::load_current_preset()
 			_effects.emplace_back(dup_effect);
 			aurora3_reload = true;
 			_reload_remaining_effects = 1;
-			load_effect(dup_effect.source_file, ini_file::load_cache(_current_preset_path), _effects.size() - 1, 0, true, true);
+			load_effect(dup_effect.source_file, current_preset(), _effects.size() - 1, 0, true, true);
 			_effects.back().dup_id = dup_id;
 		}
 
@@ -1498,25 +1650,33 @@ void reshade::runtime::load_current_preset()
 			// However these uniforms will still be saved to all flairs when changing. - To avoid potential compatibility issues(?
 			std::string real_name = variable.annotation_as_string("ui_bind").empty() ? effect_name : raw_effect_name;
 			real_name = preset.has(real_name, variable.name) ? real_name : raw_effect_name;
+			const auto binding = effect.definition_bindings.find(variable.name);
+			const char *bound_value = _ui_bind_support && binding != effect.definition_bindings.end() && !binding->second.second.empty() ? binding->second.second.c_str() : nullptr;
 
 			switch (variable.type.base)
 			{
 			case reshadefx::type::t_int:
 				get_uniform_value(variable, values.as_int, variable.type.components());
 				preset.get(real_name, variable.name, values.as_int);
+				if (bound_value != nullptr)
+					values.as_int[0] = static_cast<int32_t>(std::strtol(bound_value, nullptr, 10));
 				set_uniform_value(variable, values.as_int, variable.type.components());
 				break;
 			case reshadefx::type::t_bool:
 			case reshadefx::type::t_uint:
 				get_uniform_value(variable, values.as_uint, variable.type.components());
 				preset.get(real_name, variable.name, values.as_uint);
+				if (bound_value != nullptr)
+					values.as_uint[0] = static_cast<uint32_t>(std::strtoul(bound_value, nullptr, 10));
 				set_uniform_value(variable, values.as_uint, variable.type.components());
 				break;
 			case reshadefx::type::t_float:
 				get_uniform_value(variable, values.as_float, variable.type.components());
 				values_old = values;
 				preset.get(real_name, variable.name, values.as_float);
-				if (_is_in_preset_transition)
+				if (bound_value != nullptr)
+					values.as_float[0] = std::strtof(bound_value, nullptr);
+				if (_is_in_preset_transition && bound_value == nullptr)
 				{
 					// Perform smooth transition on floating point values
 					for (unsigned int i = 0; i < variable.type.components(); i++)
@@ -1695,58 +1855,52 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 		}
 
 		for (const uniform &variable : effect.uniforms)
-		{
-			if (variable.special != special_uniform::none ||
-				variable.annotation_as_uint("nosave"))
-				continue;
-
-			if (variable.supports_toggle_key())
-			{
-				// Save the shortcut key into the preset files
-				if (variable.toggle_key_data[0] != 0)
-					preset.set(raw_effect_name, "Key" + variable.name, variable.toggle_key_data);
-				else
-					preset.remove_key(raw_effect_name, "Key" + variable.name);
-			}
-
-			const unsigned int components = variable.type.components();
-			reshadefx::constant values;
-
-			bool aurora4_broadcast =
-				(_ui_bind_support && _aurora_feature == 4 && !variable.annotation_as_string("ui_bind").empty()) ?
-				true : false;
-			switch (variable.type.base)
-			{
-			case reshadefx::type::t_int:
-				get_uniform_value(variable, values.as_int, components);
-				if (aurora4_broadcast)
-					preset.set(raw_effect_name, variable.name, values.as_int, components);
-				else
-					preset.set(effect_name, variable.name, values.as_int, components);
-				break;
-			case reshadefx::type::t_bool:
-			case reshadefx::type::t_uint:
-				get_uniform_value(variable, values.as_uint, components);
-				if (aurora4_broadcast)
-					preset.set(raw_effect_name, variable.name, values.as_uint, components);
-				else
-					preset.set(effect_name, variable.name, values.as_uint, components);
-				break;
-			case reshadefx::type::t_float:
-				get_uniform_value(variable, values.as_float, components);
-				if (aurora4_broadcast)
-					preset.set(raw_effect_name, variable.name, values.as_float, components);
-				else
-					preset.set(effect_name, variable.name, values.as_float, components);
-				break;
-			}
-		}
+			write_uniform_to_preset(preset, effect, variable);
 	}
 }
+void reshade::runtime::write_uniform_to_preset(ini_file &preset, const effect &effect, const uniform &variable) const
+{
+	const std::string raw_effect_name = effect.source_file.filename().u8string();
+	const std::string effect_name = (_aurora_feature == 3 || (_aurora_feature == 4 && effect.flair_touched)) ? raw_effect_name + build_postfix(effect, _aurora_feature) : raw_effect_name;
+
+	if (variable.special != special_uniform::none ||
+		variable.annotation_as_uint("nosave"))
+		return;
+
+	if (variable.supports_toggle_key())
+	{
+		// Save the shortcut key into the preset files
+		if (variable.toggle_key_data[0] != 0)
+			preset.set(raw_effect_name, "Key" + variable.name, variable.toggle_key_data);
+		else
+			preset.remove_key(raw_effect_name, "Key" + variable.name);
+	}
+
+	const unsigned int components = variable.type.components();
+	reshadefx::constant values;
+
+	const bool broadcast = _ui_bind_support && _aurora_feature == 4 && !variable.annotation_as_string("ui_bind").empty();
+	const std::string &section = broadcast ? raw_effect_name : effect_name;
+	switch (variable.type.base)
+	{
+	case reshadefx::type::t_int:
+		get_uniform_value(variable, values.as_int, components);
+		preset.set(section, variable.name, values.as_int, components);
+		break;
+	case reshadefx::type::t_bool:
+	case reshadefx::type::t_uint:
+		get_uniform_value(variable, values.as_uint, components);
+		preset.set(section, variable.name, values.as_uint, components);
+		break;
+	case reshadefx::type::t_float:
+		get_uniform_value(variable, values.as_float, components);
+		preset.set(section, variable.name, values.as_float, components);
+		break;
+	}
+}
+
 void reshade::runtime::aurora4_clean_preset(ini_file &preset)
 {
-	//ini_file &preset = ini_file::load_cache(_current_preset_path);
-
 	// Build list of active techniques and effects
 	std::set<std::string> effect_name_list;
 	std::vector<std::string> technique_list;
@@ -1809,8 +1963,9 @@ void reshade::runtime::detach_current_flair() const
 	if (const std::filesystem::file_type file_type = std::filesystem::status(new_preset_path, ec).type();
 		file_type != std::filesystem::file_type::directory)
 	{
-		auto &preset = ini_file::load_cache(_current_preset_path);
-		auto &detach = ini_file::load_cache(new_preset_path);
+		auto &preset = current_preset();
+		ini_file detach(new_preset_path);
+		detach.clear();
 
 		std::vector<std::string> sections;
 		preset.get_section_names(sections);
@@ -1856,7 +2011,7 @@ bool reshade::runtime::aurora4_switch_to_flair(const std::string& flair, bool re
 		flair == _current_flair || std::find(_flairs.begin(), _flairs.end(), flair) == _flairs.end())
 		return false;
 
-	auto &preset = ini_file::load_cache(_current_preset_path);
+	auto &preset = current_preset();
 	// Save the old flair before starting the transition, while its uniform values are stable.
 	save_current_preset(preset);
 
@@ -1873,6 +2028,7 @@ bool reshade::runtime::aurora4_switch_to_flair(const std::string& flair, bool re
 	}
 
 	preset.set({}, "CurrentFlair", flair == ":" ? u8"\u2014" : flair);
+	mark_preset_modified();
 	_last_preset_switching_time = _last_present_time;
 	_is_in_preset_transition = true;
 	return true;
@@ -1880,6 +2036,7 @@ bool reshade::runtime::aurora4_switch_to_flair(const std::string& flair, bool re
 
 bool reshade::runtime::switch_to_next_preset(std::filesystem::path filter_path, bool reversed)
 {
+	std::filesystem::path next_path;
 	std::error_code ec; // This is here to ignore file system errors below
 	std::wstring filter_text;
 
@@ -1896,7 +2053,8 @@ bool reshade::runtime::switch_to_next_preset(std::filesystem::path filter_path, 
 		}
 		else
 		{
-			_current_preset_path = filter_path;
+			if (!read_preset(filter_path))
+				return false;
 			_last_preset_switching_time = _last_present_time;
 			_is_in_preset_transition = true;
 
@@ -1936,20 +2094,20 @@ bool reshade::runtime::switch_to_next_preset(std::filesystem::path filter_path, 
 	{
 		// Current preset was not in the filter path, so just use the first or last file
 		if (reversed)
-			_current_preset_path = preset_paths.back();
+			next_path = preset_paths.back();
 		else
-			_current_preset_path = preset_paths.front();
+			next_path = preset_paths.front();
 	}
 	else
 	{
 		// Current preset was found in the filter path, so use the file before or after it
 		if (auto it = std::next(preset_paths.begin(), current_preset_index); reversed)
-			_current_preset_path = (it == preset_paths.begin()) ? preset_paths.back() : *(--it);
+			next_path = (it == preset_paths.begin()) ? preset_paths.back() : *(--it);
 		else
-			_current_preset_path = (it == std::prev(preset_paths.end())) ? preset_paths.front() : *(++it);
+			next_path = (it == std::prev(preset_paths.end())) ? preset_paths.front() : *(++it);
 	}
-	if (ini_file::find_cache(_current_preset_path) != nullptr)
-		ini_file::clear_cache(_current_preset_path);
+	if (!read_preset(next_path))
+		return false;
 	_last_preset_switching_time = _last_present_time;
 	_is_in_preset_transition = true;
 
@@ -3916,7 +4074,7 @@ void reshade::runtime::load_effects(bool force_load_all)
 	if (effect_files.empty())
 		return; // No effect files found, so nothing more to do
 
-	ini_file &preset = ini_file::load_cache(_current_preset_path);
+	ini_file &preset = current_preset();
 
 	// Have to be initialized at this point or else the threads spawned below will immediately exit without reducing the remaining effects count
 	assert(_is_initialized);
@@ -3972,7 +4130,7 @@ bool reshade::runtime::reload_effect(size_t effect_index)
 	// Make sure 'is_loading' is true while loading the effect
 	_reload_remaining_effects = 1;
 
-	return load_effect(source_file, ini_file::load_cache(_current_preset_path), effect_index, 0, true, true);
+	return load_effect(source_file, current_preset(), effect_index, 0, true, true);
 }
 void reshade::runtime::reload_effects(bool force_load_all)
 {
@@ -3987,7 +4145,6 @@ void reshade::runtime::reload_effects(bool force_load_all)
 #if RESHADE_GUI
 	_show_splash = true; // Always show splash bar when reloading everything
 #endif
-	_preset_is_modified = false;
 	_reload_count++;
 	_last_reload_successful = true;
 
@@ -4164,6 +4321,20 @@ exit_failure:
 
 void reshade::runtime::update_effects()
 {
+	// A request can also arrive while only GPU resource creation is pending.
+	if (!_pending_preset_path.empty() && !is_loading())
+	{
+		const auto path = std::move(_pending_preset_path);
+		_pending_preset_path.clear();
+		if (read_preset(path))
+		{
+			_is_in_preset_transition = false;
+			save_config();
+			reload_effects();
+			return;
+		}
+	}
+
 	// Delay first load to the first render call to avoid loading while the application is still initializing
 	if (_reload_count == 0 && !_no_reload_on_init && _init_time != std::chrono::high_resolution_clock::time_point::max())
 	{
@@ -4180,9 +4351,7 @@ void reshade::runtime::update_effects()
 	}
 	else if (_frame_count == 0 && !_no_reload_on_init)
 	{
-		bool preset_modified_tmp = _preset_is_modified;
 		reload_effects();
-		_preset_is_modified = preset_modified_tmp;
 	}
 
 	if (!is_loading() && !_is_in_preset_transition && !_reload_required_effects.empty())
@@ -4220,7 +4389,7 @@ void reshade::runtime::update_effects()
 				_reload_remaining_effects += 1;
 
 				_worker_threads.emplace_back([this, effect_index, permutation_index]() {
-						load_effect(_effects[effect_index].source_file, ini_file::load_cache(_current_preset_path), effect_index, permutation_index, true);
+						load_effect(_effects[effect_index].source_file, current_preset(), effect_index, permutation_index, true);
 					});
 			}
 
@@ -4240,6 +4409,19 @@ void reshade::runtime::update_effects()
 			if (thread.joinable())
 				thread.join(); // Threads have exited, but still need to join them prior to destruction
 		_worker_threads.clear();
+
+		if (!_pending_preset_path.empty())
+		{
+			const std::filesystem::path path = std::move(_pending_preset_path);
+			_pending_preset_path.clear();
+			if (read_preset(path))
+			{
+				_is_in_preset_transition = false;
+				save_config();
+				reload_effects();
+				return;
+			}
+		}
 
 		for (effect &effect : _effects)
 			prune_uniform_bindings(effect);
@@ -5100,7 +5282,7 @@ void reshade::runtime::prune_uniform_bindings(effect &effect)
 	}
 
 	if (modified)
-		ini_file::load_cache(_current_preset_path).set(effect_name, "PreprocessorDefinitions", _preset_preprocessor_definitions[effect_name]);
+		current_preset().set(effect_name, "PreprocessorDefinitions", _preset_preprocessor_definitions[effect_name]);
 }
 
 void reshade::runtime::reset_uniform_value(uniform &variable)
@@ -5130,56 +5312,6 @@ void reshade::runtime::reset_uniform_value(uniform &variable)
 		case reshadefx::type::t_float:
 			set_uniform_value(variable, value.as_float, variable.type.components(), i);
 			break;
-		}
-	}
-}
-
-void reshade::runtime::reset_uniform_value(uniform &variable, std::string &bind_value)
-{
-	auto &effect = _effects[variable.effect_index];
-	std::vector<std::pair<std::string, std::string>> *pp_scope = nullptr;
-	std::vector<std::pair<std::string, std::string>>::iterator pp_it;
-	if (variable.special != reshade::special_uniform::none)
-	{
-		std::memset(_effects[variable.effect_index].uniform_data_storage.data() + variable.offset, 0, variable.size);
-		return;
-	}
-	static const reshadefx::constant zero = {};
-
-	// Need to use typed setters, to ensure values are properly forced to floating point in D3D9
-	for (size_t i = 0, array_length = (variable.type.is_array() ? variable.type.array_length : 1); i < array_length; ++i)
-	{
-		const reshadefx::constant &value = variable.has_initializer_value ? variable.type.is_array() ? variable.initializer_value.array_data[i] : variable.initializer_value : zero;
-
-		switch (variable.type.base)
-		{
-			case reshadefx::type::t_int:
-			{
-				set_uniform_value(variable, value.as_int, variable.type.components(), i);
-				if (i == 0)
-					bind_value = std::to_string(value.as_int[0]);
-				break;
-			}
-			case reshadefx::type::t_bool:
-			case reshadefx::type::t_uint:
-			{
-				set_uniform_value(variable, value.as_uint, variable.type.components(), i);
-				if (i == 0)
-					bind_value = std::to_string(value.as_uint[0]);
-				break;
-			}
-			case reshadefx::type::t_float:
-			{
-				set_uniform_value(variable, value.as_float, variable.type.components(), i);
-				if (i == 0)
-					bind_value = std::to_string(value.as_float[0]);
-				break;
-			}
-		}
-		if (i == 0)
-		{
-			get_preprocessor_definition(effect.source_file.filename().u8string(), effect.definition_bindings[variable.name].first, 0b001, pp_scope, pp_it);
-			pp_it->second = bind_value;
 		}
 	}
 }
@@ -5447,16 +5579,26 @@ void reshade::runtime::save_screenshot(const char *postfix_in)
 			pixels.data(),
 			screenshot_format >= 4 ? (_back_buffer_format == api::format::r16g16b16a16_float ? api::format::r16g16b16_float : api::format::r16g16b16_unorm) : api::format::r8g8b8a8_unorm))
 	{
-		const bool include_preset =
-			_screenshot_include_preset &&
-			postfix != "Before" && postfix != "Overlay" &&
-			ini_file::flush_cache(_current_preset_path);
+		std::unique_ptr<ini_file> screenshot_preset;
+		if (_screenshot_include_preset && postfix != "Before" && postfix != "Overlay")
+		{
+			std::filesystem::path path = screenshot_path;
+			path.replace_extension(L".ini");
+			std::error_code ec;
+			if (path == _current_preset_path || std::filesystem::equivalent(path, _current_preset_path, ec))
+				save_current_preset();
+			else
+			{
+				screenshot_preset = std::make_unique<ini_file>(path);
+				screenshot_preset->copy_contents_from(current_preset());
+			}
+		}
 
 		// Play screenshot sound
 		if (!_screenshot_sound_path.empty())
 			utils::play_sound_async(g_reshade_base_path / _screenshot_sound_path);
 
-		_worker_threads.emplace_back([this, screenshot_count, screenshot_format, screenshot_path, postfix, pixels = std::move(pixels), include_preset]() mutable {
+		_worker_threads.emplace_back([this, screenshot_count, screenshot_format, screenshot_path, postfix, pixels = std::move(pixels), screenshot_preset = std::move(screenshot_preset)]() mutable {
 			// Remove alpha channel
 			int comp = 4;
 			if (screenshot_format >= 4)
@@ -5642,15 +5784,8 @@ void reshade::runtime::save_screenshot(const char *postfix_in)
 			{
 				execute_screenshot_post_save_command(screenshot_path, screenshot_count, postfix);
 
-				if (include_preset)
-				{
-					std::filesystem::path screenshot_preset_path = screenshot_path;
-					screenshot_preset_path.replace_extension(L".ini");
-
-					// Preset was flushed to disk, so can just copy it over to the new location
-					if (!std::filesystem::copy_file(_current_preset_path, screenshot_preset_path, std::filesystem::copy_options::overwrite_existing, ec))
-						log::message(log::level::error, "Failed to copy preset file for screenshot to '%s' with error code %d!", screenshot_preset_path.u8string().c_str(), ec.value());
-				}
+				if (screenshot_preset && !screenshot_preset->save())
+					log::message(log::level::error, "Failed to save preset file for screenshot to '%s'!", screenshot_preset->path().u8string().c_str());
 
 #if RESHADE_ADDON
 				invoke_addon_event<addon_event::reshade_screenshot>(this, screenshot_path.u8string().c_str());

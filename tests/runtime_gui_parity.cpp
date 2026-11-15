@@ -58,7 +58,9 @@ int main(int argc, char **argv)
 {
 	try
 	{
-		require(argc == 3, "Usage: runtime_gui_parity <DLL> <new-output-directory>");
+		require(argc == 4, "Usage: runtime_gui_parity <DLL> <new-output-directory> <gui|headless>");
+		const std::string runtime_mode = argv[3];
+		require(runtime_mode == "gui" || runtime_mode == "headless", "Expected gui or headless runtime mode");
 		const fs::path dll_path = fs::absolute(argv[1]);
 		const fs::path root = fs::absolute(argv[2]);
 		require(!fs::exists(root), "Use a new output directory to preserve existing fixtures");
@@ -88,10 +90,11 @@ int main(int argc, char **argv)
 		ComPtr<IDXGISwapChain> swapchain;
 		require(SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &swapchain, &device, nullptr, &context)), "Could not create WARP device");
 
-		for (int scenario = 0; scenario != 4; ++scenario)
+		for (int scenario = 0; scenario != 6; ++scenario)
 		{
-			const bool auto_save = scenario != 0;
-			const int feature = scenario < 2 ? 1 : scenario + 1;
+			const bool configured_auto_save = scenario % 2 != 0;
+			const bool auto_save = runtime_mode == "gui" && configured_auto_save;
+			const int feature = scenario < 2 ? 1 : scenario < 4 ? 3 : 4;
 			const fs::path directory = root / std::to_string(scenario);
 			fs::create_directory(directory);
 			const fs::path preset = directory / "preset.ini";
@@ -108,7 +111,7 @@ int main(int argc, char **argv)
 			write_file(config,
 				"[GENERAL]\nEffectSearchPaths=" + directory.u8string() + "\nPresetPath=" + preset.u8string() +
 				"\nIntermediateCachePath=" + directory.u8string() + "\nNoEffectCache=1\nEffectTimeDelay=250\nAuroraFeature=" + std::to_string(feature) +
-				"\n[OVERLAY]\nTutorialProgress=4\nShowFPS=0\nAutoSavePreset=" + (auto_save ? "1" : "0") +
+				"\n[OVERLAY]\nTutorialProgress=4\nShowFPS=0\nAutoSavePreset=" + (configured_auto_save ? "1" : "0") +
 				"\n[INPUT]\nKeyEffects=117,0,0,0\nKeyNextFlair=120,0,0,0\n" +
 				(scenario == 1 ? "" : "[SCREENSHOT]\nPostSaveCommandEnabled=0\n"));
 
@@ -190,7 +193,7 @@ int main(int argc, char **argv)
 			require(read_file(exported).find("TechniqueGroup1=Main@Parity.fx") != std::string::npos, "Technique group was lost");
 			destroy(runtime);
 			require(read_file(config).find(scenario == 1 ? "PostSaveCommandEnabled=1" : "PostSaveCommandEnabled=0") != std::string::npos, "Screenshot command default/persistence is incorrect");
-			std::cout << "PASS feature=" << feature << " auto_save=" << auto_save << '\n';
+			std::cout << "PASS feature=" << feature << " configured_auto_save=" << configured_auto_save << " effective_auto_save=" << auto_save << '\n';
 		}
 		DestroyWindow(window);
 		// Keep the module loaded until process exit, after all COM wrappers are released.

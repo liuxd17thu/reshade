@@ -336,7 +336,11 @@ void reshade::runtime::reset_uniform_value(api::effect_uniform_variable handle)
 	if (variable == nullptr)
 		return;
 
+	const auto &storage = _effects[variable->effect_index].uniform_data_storage;
+	const std::vector<uint8_t> previous(storage.begin() + variable->offset, storage.begin() + variable->offset + variable->size);
 	reset_uniform_value(*variable);
+	if (!std::equal(previous.begin(), previous.end(), storage.begin() + variable->offset))
+		save_uniform_edit(*variable);
 }
 
 void reshade::runtime::get_uniform_value_bool(api::effect_uniform_variable handle, bool *values, size_t count, size_t array_index) const
@@ -390,7 +394,11 @@ void reshade::runtime::set_uniform_value_bool(api::effect_uniform_variable handl
 	if (variable == nullptr)
 		return;
 
+	const auto &storage = _effects[variable->effect_index].uniform_data_storage;
+	const std::vector<uint8_t> previous(storage.begin() + variable->offset, storage.begin() + variable->offset + variable->size);
 	set_uniform_value(*variable, values, count, array_index);
+	if (!std::equal(previous.begin(), previous.end(), storage.begin() + variable->offset))
+		save_uniform_edit(*variable);
 }
 void reshade::runtime::set_uniform_value_float(api::effect_uniform_variable handle, const float *values, size_t count, size_t array_index)
 {
@@ -398,7 +406,11 @@ void reshade::runtime::set_uniform_value_float(api::effect_uniform_variable hand
 	if (variable == nullptr)
 		return;
 
+	const auto &storage = _effects[variable->effect_index].uniform_data_storage;
+	const std::vector<uint8_t> previous(storage.begin() + variable->offset, storage.begin() + variable->offset + variable->size);
 	set_uniform_value(*variable, values, count, array_index);
+	if (!std::equal(previous.begin(), previous.end(), storage.begin() + variable->offset))
+		save_uniform_edit(*variable);
 }
 void reshade::runtime::set_uniform_value_int(api::effect_uniform_variable handle, const int32_t *values, size_t count, size_t array_index)
 {
@@ -406,7 +418,11 @@ void reshade::runtime::set_uniform_value_int(api::effect_uniform_variable handle
 	if (variable == nullptr)
 		return;
 
+	const auto &storage = _effects[variable->effect_index].uniform_data_storage;
+	const std::vector<uint8_t> previous(storage.begin() + variable->offset, storage.begin() + variable->offset + variable->size);
 	set_uniform_value(*variable, values, count, array_index);
+	if (!std::equal(previous.begin(), previous.end(), storage.begin() + variable->offset))
+		save_uniform_edit(*variable);
 }
 void reshade::runtime::set_uniform_value_uint(api::effect_uniform_variable handle, const uint32_t *values, size_t count, size_t array_index)
 {
@@ -414,7 +430,11 @@ void reshade::runtime::set_uniform_value_uint(api::effect_uniform_variable handl
 	if (variable == nullptr)
 		return;
 
+	const auto &storage = _effects[variable->effect_index].uniform_data_storage;
+	const std::vector<uint8_t> previous(storage.begin() + variable->offset, storage.begin() + variable->offset + variable->size);
 	set_uniform_value(*variable, values, count, array_index);
+	if (!std::equal(previous.begin(), previous.end(), storage.begin() + variable->offset))
+		save_uniform_edit(*variable);
 }
 
 void reshade::runtime::enumerate_texture_variables(const char *effect_name_in, void(*callback)(effect_runtime *runtime, api::effect_texture_variable variable, void *user_data), void *user_data)
@@ -970,10 +990,13 @@ void reshade::runtime::set_technique_state(api::effect_technique handle, bool en
 	if (tech == nullptr)
 		return;
 
+	const bool previous = tech->enabled;
 	if (enabled)
 		enable_technique(*tech);
 	else
 		disable_technique(*tech);
+	if (tech->enabled != previous)
+		save_current_preset();
 }
 
 constexpr int EFFECT_SCOPE_FLAG = 0b001;
@@ -1076,7 +1099,7 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 			else
 				_preset_preprocessor_definitions[effect_name].emplace_back(name, value);
 
-			scope_mask_updated = PRESET_SCOPE_FLAG;
+			scope_mask_updated = effect_name.empty() ? PRESET_SCOPE_FLAG : EFFECT_SCOPE_FLAG;
 		}
 	}
 
@@ -1084,7 +1107,7 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 	{
 		if ((scope_mask_updated & EFFECT_SCOPE_FLAG) != 0)
 		{
-			ini_file &preset = ini_file::load_cache(_current_preset_path);
+			ini_file &preset = current_preset();
 
 			if (const auto effect_definitions_it = _preset_preprocessor_definitions.find(effect_name);
 				effect_definitions_it != _preset_preprocessor_definitions.end() && !effect_definitions_it->second.empty())
@@ -1094,7 +1117,7 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 		}
 		if ((scope_mask_updated & PRESET_SCOPE_FLAG) != 0)
 		{
-			ini_file &preset = ini_file::load_cache(_current_preset_path);
+			ini_file &preset = current_preset();
 
 			if (const auto preset_definitions_it = _preset_preprocessor_definitions.find({});
 				preset_definitions_it != _preset_preprocessor_definitions.end() && !preset_definitions_it->second.empty())
@@ -1107,7 +1130,29 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 			ini_file::load_cache(_config_path).set("GENERAL", "PreprocessorDefinitions", _global_preprocessor_definitions);
 		}
 
-		reload_effect_next_frame((scope_mask_updated & (GLOBAL_SCOPE_FLAG | PRESET_SCOPE_FLAG)) != 0 ? nullptr : effect_name.c_str());
+		if ((scope_mask_updated & (EFFECT_SCOPE_FLAG | PRESET_SCOPE_FLAG)) != 0)
+			mark_preset_modified();
+		const bool all_effects = (scope_mask_updated & (GLOBAL_SCOPE_FLAG | PRESET_SCOPE_FLAG)) != 0;
+		// Clones use the same effect-scoped definitions. Recompile every affected instance.
+		for (size_t index = 0; index < _effects.size(); ++index)
+			if (all_effects || _effects[index].source_file.filename().u8string() == effect_name)
+			{
+				for (auto &[variable_name, binding] : _effects[index].definition_bindings)
+					if (binding.first == name)
+					{
+						std::vector<std::pair<std::string, std::string>> *scope = nullptr;
+						std::vector<std::pair<std::string, std::string>>::iterator definition;
+						binding.second = get_preprocessor_definition(_effects[index].source_file.filename().u8string(), name,
+							EFFECT_SCOPE_FLAG | PRESET_SCOPE_FLAG | GLOBAL_SCOPE_FLAG, scope, definition) ? definition->second : std::string();
+						if (_ui_bind_support && !binding.second.empty())
+							current_preset().set(_effects[index].source_file.filename().u8string(), variable_name, binding.second);
+					}
+				const auto request = std::make_pair(index, size_t(0));
+				if (!all_effects && std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+					_reload_required_effects.push_back(request);
+			}
+		if (all_effects)
+			reload_effect_next_frame(nullptr);
 	}
 }
 bool reshade::runtime::get_preprocessor_definition(const char *name, char *value, size_t *size) const
@@ -1326,7 +1371,10 @@ void reshade::runtime::set_effects_state(bool enabled)
 
 void reshade::runtime::save_current_preset() const
 {
-	save_current_preset(ini_file::load_cache(_current_preset_path));
+	if ((_reload_remaining_effects != std::numeric_limits<size_t>::max() && _reload_remaining_effects != 0) || _is_in_preset_transition)
+		return;
+	save_current_preset(current_preset());
+	mark_preset_modified();
 }
 void reshade::runtime::export_current_preset(const char *path_in) const
 {
@@ -1338,14 +1386,16 @@ void reshade::runtime::export_current_preset(const char *path_in) const
 	std::error_code ec;
 	resolve_path(preset_path, ec);
 
-	if (ini_file *const cached_preset = ini_file::find_cache(preset_path))
+	if (preset_path == _current_preset_path || std::filesystem::equivalent(preset_path, _current_preset_path, ec))
 	{
-		save_current_preset(*cached_preset);
+		save_current_preset();
 		return;
 	}
 
 	ini_file preset(preset_path);
-	save_current_preset(preset);
+	preset.copy_contents_from(current_preset());
+	if (!is_loading() && !_is_in_preset_transition)
+		save_current_preset(preset);
 	preset.save();
 }
 
@@ -1373,32 +1423,21 @@ void reshade::runtime::set_current_preset_path(const char *path_in)
 
 	std::filesystem::path preset_path = std::filesystem::u8path(path_in);
 
-	// Only change preset when this is a valid preset path
 	std::error_code ec;
-	if (resolve_preset_path(preset_path, ec))
+	if (!resolve_preset_path(preset_path, ec))
+		return;
+
+	if (is_loading())
 	{
-		if (is_loading())
-		{
-			_current_preset_path = std::move(preset_path);
-		}
-		else
-		{
-			// Stop any preset transition that may still be happening
-			_is_in_preset_transition = false;
+		_pending_preset_path = std::move(preset_path);
+		return;
+	}
 
-			// Reload preset even if it is the same as before
-			if (preset_path != _current_preset_path)
-			{
-				// First save current preset, before switching to a new one
-				save_current_preset();
-
-				_current_preset_path = std::move(preset_path);
-
-				save_config();
-			}
-
-			load_current_preset();
-		}
+	if (read_preset(preset_path))
+	{
+		_is_in_preset_transition = false;
+		save_config();
+		load_current_preset();
 	}
 }
 
@@ -1425,6 +1464,7 @@ void reshade::runtime::reorder_techniques(size_t count, const api::effect_techni
 	}
 
 	reorder_techniques(std::move(technique_indices));
+	save_current_preset();
 }
 
 #if RESHADE_GUI == 0
