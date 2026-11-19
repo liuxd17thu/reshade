@@ -1472,8 +1472,19 @@ void reshade::runtime::load_current_preset()
 
 	}
 
+	const bool check_reloads = aurora3_reload || _reload_remaining_effects != 0 && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time);
+	std::unordered_map<std::string, std::unordered_map<std::string, std::string>> existing_ui_bindings;
+
 	for (effect &effect : _effects) {
-		preset.get(effect.source_file.filename().u8string(), "PreprocessorDefinitions", preset_preprocessor_definitions[effect.source_file.filename().u8string()]);
+		const std::string effect_name = effect.source_file.filename().u8string();
+		if (check_reloads && _ui_bind_support && !effect.definition_bindings.empty())
+		{
+			auto &bindings = existing_ui_bindings[effect_name];
+			for (const auto &[variable_name, binding] : effect.definition_bindings)
+				if (!binding.second.empty())
+					bindings.try_emplace(binding.first, binding.second);
+		}
+		preset.get(effect_name, "PreprocessorDefinitions", preset_preprocessor_definitions[effect_name]);
 		// Scan and build ui_binds
 		for (auto &variable : effect.uniforms) {
 			std::string ui_bind_definition { variable.annotation_as_string("ui_bind") };
@@ -1485,10 +1496,10 @@ void reshade::runtime::load_current_preset()
 				[ui_bind_definition](std::pair<std::string, std::string> it) { return it.first == ui_bind_definition; });
 				match != preset_preprocessor_definitions[""].end())
 				data_str = match->second;
-			if (const auto &match = std::find_if(preset_preprocessor_definitions[effect.source_file.filename().u8string()].cbegin(),
-					preset_preprocessor_definitions[effect.source_file.filename().u8string()].cend(),
+			if (const auto &match = std::find_if(preset_preprocessor_definitions[effect_name].cbegin(),
+					preset_preprocessor_definitions[effect_name].cend(),
 					[ui_bind_definition](std::pair<std::string, std::string> it) { return it.first == ui_bind_definition; });
-				match != preset_preprocessor_definitions[effect.source_file.filename().u8string()].end())
+				match != preset_preprocessor_definitions[effect_name].end())
 				data_str = match->second;
 
 			if (data_str.empty())
@@ -1520,14 +1531,50 @@ void reshade::runtime::load_current_preset()
 	}
 
 	// Recompile effects if preprocessor definitions have changed or running in performance mode (in which case all preset values are compile-time constants)
-	if (aurora3_reload || _reload_remaining_effects != 0 && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time)) // ... unless this is the 'load_current_preset' call in 'update_effects' or the call every frame during preset transition
+	if (check_reloads) // ... unless this is the 'load_current_preset' call in 'update_effects' or the call every frame during preset transition
 	{
-		if (_performance_mode || preset_preprocessor_definitions != _preset_preprocessor_definitions)
+		const auto definitions_changed = [&]() {
+			auto collect_definitions = [](const std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> &source, const std::string &scope) {
+				std::unordered_map<std::string, std::string> result;
+				if (const auto it = source.find(scope); it != source.end())
+					for (const auto &[name, value] : it->second)
+						result.try_emplace(name, value); // First definition wins, matching 'add_macro_definition'
+				return result;
+			};
+
+			auto scopes_equal = [&](const std::string &scope) {
+				auto current_defs = collect_definitions(_preset_preprocessor_definitions, scope);
+				auto next_defs = collect_definitions(preset_preprocessor_definitions, scope);
+				if (_ui_bind_support && !scope.empty())
+				{
+					// 'save_current_preset' persists active ui_bind values into the preset section without mutating '_preset_preprocessor_definitions'.
+					// Compare against pre-existing bindings so saving and re-reading the same preset does not trigger a full reload.
+					if (const auto it = existing_ui_bindings.find(scope); it != existing_ui_bindings.end())
+						for (const auto &[name, value] : it->second)
+						{
+							current_defs.try_emplace(name, value);
+							next_defs.try_emplace(name, value);
+						}
+				}
+				return current_defs == next_defs;
+			};
+
+			for (const auto &[scope, _] : preset_preprocessor_definitions)
+				if (!scopes_equal(scope))
+					return true;
+			for (const auto &[scope, _] : _preset_preprocessor_definitions)
+				if (preset_preprocessor_definitions.find(scope) == preset_preprocessor_definitions.end() && !scopes_equal(scope))
+					return true;
+			return false;
+		};
+
+		if (_performance_mode || definitions_changed())
 		{
 			_preset_preprocessor_definitions = std::move(preset_preprocessor_definitions);
 			reload_effects();
 			return; // Preset values are loaded in 'update_effects' during effect loading
 		}
+		_preset_preprocessor_definitions = std::move(preset_preprocessor_definitions);
 
 		auto aurora_feature = _aurora_feature;
 		if (std::find_if(technique_list.cbegin(), technique_list.cend(),
@@ -1841,21 +1888,23 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 				preset_it != _preset_preprocessor_definitions.end())
 			{
 				auto pp_with_value { preset_it->second };
-				// Firstly, remove the preset preprocessors if they exist in definition_bindings
-				for (auto &definition_bind : effect.definition_bindings)
+				// Update existing ui_bind entries in-place to preserve definition order, and append only missing ones
+				for (const auto &definition_bind : effect.definition_bindings)
 				{
-					if (auto match = std::find_if(pp_with_value.begin(), pp_with_value.end(),
-							[&](const auto &def_bind) { return def_bind.first == definition_bind.second.first; });
-						match != pp_with_value.end()
-						)
+					const auto match = std::find_if(pp_with_value.begin(), pp_with_value.end(),
+						[&](const auto &def_bind) { return def_bind.first == definition_bind.second.first; });
+					if (match != pp_with_value.end())
 					{
-						pp_with_value.erase(match);
+						if (definition_bind.second.second.empty())
+							pp_with_value.erase(match);
+						else
+							match->second = definition_bind.second.second;
+					}
+					else if (!definition_bind.second.second.empty())
+					{
+						pp_with_value.push_back(definition_bind.second);
 					}
 				}
-				// Then, append again
-				for (auto &definition_bind : effect.definition_bindings)
-					if(definition_bind.second.second != "")
-						pp_with_value.insert(pp_with_value.end(), definition_bind.second);
 				if (!pp_with_value.empty())
 					preset.set(raw_effect_name, "PreprocessorDefinitions", pp_with_value);
 				else
