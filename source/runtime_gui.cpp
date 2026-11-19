@@ -4392,10 +4392,10 @@ void reshade::runtime::draw_variable_editor()
 			if (const auto preset_it = _preset_preprocessor_definitions.find(raw_effect_name);
 				preset_it != _preset_preprocessor_definitions.end() && !preset_it->second.empty())
 			{
-				_preset_preprocessor_definitions.erase(preset_it);
+				preset_it->second.clear();
 				if (_ui_bind_support && !effect.definition_bindings.empty())
 					for (auto &bindings : effect.definition_bindings)
-						_preset_preprocessor_definitions[raw_effect_name].push_back(bindings.second);
+						preset_it->second.push_back(bindings.second);
 				force_reload_effect = true;
 			}
 
