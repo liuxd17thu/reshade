@@ -5325,7 +5325,7 @@ void reshade::runtime::draw_technique_editor()
 					}
 					ImGui::SameLine(ImGui::GetContentRegionAvail().x - button_size + _imgui_context->Style.ItemSpacing.x);
 					// Offer to drop the preset values of this effect when nothing keeps them alive anyway (duplicates in GShade 3 mode are removed with the button above instead)
-					ImGui::BeginDisabled(!(removable || force_removable && _imgui_context->IO.KeyShift));
+					ImGui::BeginDisabled(is_loading() || !(removable || force_removable && _imgui_context->IO.KeyShift));
 					if (ImGui::Button(ICON_FK_TRASH, ImVec2(button_size, 0)))
 					{
 						if (force_removable && _imgui_context->IO.KeyShift)
@@ -5616,21 +5616,29 @@ void reshade::runtime::draw_technique_editor()
 				}
 			}
 
-		// Save the cleared state before loading the preset re-enables techniques with an "enabled" annotation.
+		// Save the cleared state before reloading re-enables techniques with an "enabled" annotation.
 		// This also removes disabled techniques and cleared groups from the preset before they can be restored.
 		save_current_preset();
 
-		// Reset the effect to the defaults from the effect file
-		_preset_preprocessor_definitions[raw_effect_name].clear();
+		// Reset the effect to the defaults from the effect file.
+		// In GShade 3 mode, active clones still share effect-scoped preprocessor definitions under raw_effect_name.
+		const bool has_active_clone = _aurora_feature == 3 && std::any_of(_techniques.cbegin(), _techniques.cend(),
+			[this, remove_preset_section, &raw_effect_name](const technique &tech) {
+				if (tech.effect_index == remove_preset_section || tech.annotation_as_uint("nosave"))
+					return false;
+				const auto &other = _effects[tech.effect_index];
+				return !other.dup_id.empty() && other.source_file.filename().u8string() == raw_effect_name &&
+					(tech.enabled || tech.toggle_key_data[0] != 0 || (tech.group_id > 0 && tech.group_id <= 8));
+			});
+		if (!has_active_clone)
+			_preset_preprocessor_definitions[raw_effect_name].clear();
 		_effects[remove_preset_section].definition_bindings.clear();
-		load_current_preset();
 
-		// Recompile so the effect uses the default preprocessor definitions again
+		// Recompile only this effect; 'update_effects' will apply the preset once loading finishes without triggering a full reload.
 		if (!is_loading())
 			reload_effect(remove_preset_section);
 
-		if (!_auto_save_preset)
-			_preset_is_modified = true;
+		mark_preset_modified();
 	}
 
 	if (_aurora_feature == 3) {
