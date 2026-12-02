@@ -65,6 +65,14 @@ namespace reshade
 			const auto it1 = _sections.find(section);
 			return it1 != _sections.end();
 		}
+		void ensure_section(const std::string &section)
+		{
+			if (_sections.try_emplace(section).second)
+			{
+				_modified = true;
+				_modified_at = std::filesystem::file_time_type::clock::now();
+			}
+		}
 		bool get_section_names(std::vector<std::string> &data)
 		{
 			data.clear();

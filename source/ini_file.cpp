@@ -174,16 +174,15 @@ bool reshade::ini_file::save()
 
 	for (const std::string &section_name : section_names)
 	{
-		if (const section_type &keys = _sections.at(section_name); !keys.empty())
-		{
-			// Empty section should have been sorted to the top, so do not need to append it before keys
-			if (!section_name.empty())
-				data += '[' + section_name + ']' + '\n';
+		const section_type &keys = _sections.at(section_name);
+		if (!section_name.empty())
+			data += '[' + section_name + ']' + '\n';
+		else if (keys.empty())
+			continue;
 
-			std::string lines; lines.reserve(512);
-			export_section(keys, lines);
-			data += lines;
-		}
+		std::string lines; lines.reserve(512);
+		export_section(keys, lines);
+		data += lines;
 	}
 
 	FILE *const file = _wfsopen(_path.c_str(), L"w", SH_DENYWR);
