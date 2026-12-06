@@ -5053,26 +5053,25 @@ void reshade::runtime::draw_variable_editor()
 					bool ui_bind_managed = false;
 
 					char value[256];
-					if (get_preprocessor_definition(raw_effect_name, definition.first, 0b111, definition_scope, definition_it))
+					if (_ui_bind_support)
 					{
-						if (_ui_bind_support)
+						const auto match = std::find_if(effect.definition_bindings.begin(), effect.definition_bindings.end(),
+							[&](const auto &def_bind) { return definition.first == def_bind.second.first; });
+						if (match != effect.definition_bindings.end())
 						{
-							const auto match = std::find_if(effect.definition_bindings.begin(), effect.definition_bindings.end(),
-								[&](const auto &def_bind) { return definition.first == def_bind.second.first; });
-							if (match != effect.definition_bindings.end())
-							{
-								ui_bind_managed = true;
-								definition.second = match->second.second;
-								value[match->second.second.copy(value, sizeof(value) - 1)] = '\0';
-							}
-							else
-								value[definition_it->second.copy(value, sizeof(value) - 1)] = '\0';
+							ui_bind_managed = true;
+							const std::string &display_value = match->second.second.empty() ? definition.second : match->second.second;
+							definition.second = display_value;
+							value[display_value.copy(value, sizeof(value) - 1)] = '\0';
 						}
-						else
-							value[definition_it->second.copy(value, sizeof(value) - 1)] = '\0';
 					}
-					else
-						value[0] = '\0';
+					if (!ui_bind_managed)
+					{
+						if (get_preprocessor_definition(raw_effect_name, definition.first, 0b111, definition_scope, definition_it))
+							value[definition_it->second.copy(value, sizeof(value) - 1)] = '\0';
+						else
+							value[0] = '\0';
+					}
 					if (ui_bind_managed)
 						ImGui::BeginDisabled();
 					if (ImGui::InputTextWithHint(definition.first.c_str(), definition.second.c_str(), value, sizeof(value), ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue))
@@ -5108,7 +5107,7 @@ void reshade::runtime::draw_variable_editor()
 					if (force_reload_effect) // Cannot compare iterators if definitions were just modified above
 						continue;
 
-					if (ImGui::BeginPopupContextItem())
+					if (!ui_bind_managed && ImGui::BeginPopupContextItem())
 					{
 						if (ImGui::Button(ICON_FK_UNDO " " + _("Reset to default"), ImVec2(18.0f * ImGui::GetFontSize(), 0)))
 						{
