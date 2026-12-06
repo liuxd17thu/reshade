@@ -8,6 +8,7 @@
 #include "ini_file.hpp"
 #include "addon_manager.hpp"
 #include "input.hpp"
+#include <cstdlib> // std::strtof, std::strtol, std::strtoul
 #include <algorithm> // std::all_of, std::find, std::find_if, std::for_each, std::remove_if
 
 extern bool resolve_path(std::filesystem::path &path, std::error_code &ec, const std::filesystem::path &base = g_reshade_base_path);
@@ -1133,24 +1134,56 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 		if ((scope_mask_updated & (EFFECT_SCOPE_FLAG | PRESET_SCOPE_FLAG)) != 0)
 			mark_preset_modified();
 		const bool all_effects = (scope_mask_updated & (GLOBAL_SCOPE_FLAG | PRESET_SCOPE_FLAG)) != 0;
-		// Clones use the same effect-scoped definitions. Recompile every affected instance.
-		for (size_t index = 0; index < _effects.size(); ++index)
-			if (all_effects || _effects[index].source_file.filename().u8string() == effect_name)
+		// ui_bind only responds to effect-scoped definitions; global/preset changes must not mutate effect bindings or preset sections.
+		if ((scope_mask_updated & EFFECT_SCOPE_FLAG) != 0 && !effect_name.empty())
+		{
+			ini_file &preset = current_preset();
+			// Clones use the same effect-scoped definitions. Recompile every affected instance.
+			for (size_t index = 0; index < _effects.size(); ++index)
 			{
+				if (_effects[index].source_file.filename().u8string() != effect_name)
+					continue;
 				for (auto &[variable_name, binding] : _effects[index].definition_bindings)
-					if (binding.first == name)
+				{
+					if (binding.first != name)
+						continue;
+
+					const auto uniform_it = std::find_if(_effects[index].uniforms.begin(), _effects[index].uniforms.end(),
+						[&variable_name](const uniform &var) { return var.name == variable_name; });
+
+					std::vector<std::pair<std::string, std::string>> *scope = nullptr;
+					std::vector<std::pair<std::string, std::string>>::iterator definition;
+					if (get_preprocessor_definition(effect_name, name, EFFECT_SCOPE_FLAG, scope, definition) && !definition->second.empty())
 					{
-						std::vector<std::pair<std::string, std::string>> *scope = nullptr;
-						std::vector<std::pair<std::string, std::string>>::iterator definition;
-						binding.second = get_preprocessor_definition(_effects[index].source_file.filename().u8string(), name,
-							EFFECT_SCOPE_FLAG | PRESET_SCOPE_FLAG | GLOBAL_SCOPE_FLAG, scope, definition) ? definition->second : std::string();
-						if (_ui_bind_support && !binding.second.empty())
-							current_preset().set(_effects[index].source_file.filename().u8string(), variable_name, binding.second);
+						binding.second = definition->second;
+						if (_ui_bind_support && uniform_it != _effects[index].uniforms.end())
+						{
+							switch (uniform_it->type.base)
+							{
+							case reshadefx::type::t_float: set_uniform_value(*uniform_it, std::strtof(binding.second.c_str(), nullptr)); break;
+							case reshadefx::type::t_int: set_uniform_value(*uniform_it, static_cast<int32_t>(std::strtol(binding.second.c_str(), nullptr, 10))); break;
+							default: set_uniform_value(*uniform_it, static_cast<uint32_t>(std::strtoul(binding.second.c_str(), nullptr, 10))); break;
+							}
+							write_uniform_to_preset(preset, _effects[index], *uniform_it);
+						}
 					}
+					else
+					{
+						// Clear only the bound value while keeping the macro name registered so the upcoming recompile
+						// excludes any same-named global/preset macro and recovers the shader's own #ifndef default.
+						binding.second.clear();
+						if (_ui_bind_support && uniform_it != _effects[index].uniforms.end())
+						{
+							const std::string section = (_aurora_feature == 4) ? effect_name : (effect_name + build_postfix(_effects[index], _aurora_feature));
+							preset.remove_key(section, variable_name);
+						}
+					}
+				}
 				const auto request = std::make_pair(index, size_t(0));
 				if (!all_effects && std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
 					_reload_required_effects.push_back(request);
 			}
+		}
 		if (all_effects)
 			reload_effect_next_frame(nullptr);
 	}

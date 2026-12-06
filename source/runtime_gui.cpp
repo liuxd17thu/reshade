@@ -4599,6 +4599,13 @@ void reshade::runtime::draw_variable_editor()
 			{
 				for (const std::pair<std::string, std::string> &definition : effect.definitions)
 				{
+					if (_ui_bind_support && (
+						std::any_of(effect.definition_bindings.begin(), effect.definition_bindings.end(),
+							[&definition](const auto &binding) { return binding.second.first == definition.first; }) ||
+						std::any_of(effect.uniforms.begin(), effect.uniforms.end(),
+							[&definition](const uniform &variable) { return variable.annotation_as_string("ui_bind") == definition.first; })))
+						continue; // Effect-scoped ui_bind macros are isolated from preset-level definitions
+
 					if (const auto it = std::remove_if(preset_it->second.begin(), preset_it->second.end(),
 							[&definition](const std::pair<std::string, std::string> &preset_definition) { return preset_definition.first == definition.first; });
 						it != preset_it->second.end())
@@ -4614,8 +4621,9 @@ void reshade::runtime::draw_variable_editor()
 			{
 				preset_it->second.clear();
 				if (_ui_bind_support && !effect.definition_bindings.empty())
-					for (auto &bindings : effect.definition_bindings)
-						preset_it->second.push_back(bindings.second);
+					for (const auto &bindings : effect.definition_bindings)
+						if (!bindings.second.second.empty())
+							preset_it->second.push_back(bindings.second);
 				force_reload_effect = true;
 			}
 
@@ -4742,9 +4750,10 @@ void reshade::runtime::draw_variable_editor()
 			{
 			case reshadefx::type::t_bool:
 				get_uniform_value(variable, value.as_uint, variable.type.components());
-				if (_ui_bind_support && effect.definition_bindings.count(variable.name))
+				if (const auto bind_it = _ui_bind_support ? effect.definition_bindings.find(variable.name) : effect.definition_bindings.end();
+					bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
 				{
-					value.as_uint[0] = effect.definition_bindings[variable.name].second == "0" ? 0 : 1;
+					value.as_uint[0] = bind_it->second.second == "0" ? 0 : 1;
 					set_uniform_value(variable, reinterpret_cast<bool *>(value.as_uint));
 				}
 				for (size_t i = 0; is_default_value && i < variable.type.components(); i++)
@@ -4753,9 +4762,12 @@ void reshade::runtime::draw_variable_editor()
 			case reshadefx::type::t_int:
 			case reshadefx::type::t_uint:
 				get_uniform_value(variable, value.as_int, variable.type.components());
-				if (_ui_bind_support && effect.definition_bindings.count(variable.name))
+				if (const auto bind_it = _ui_bind_support ? effect.definition_bindings.find(variable.name) : effect.definition_bindings.end();
+					bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
 				{
-					value.as_int[0] = std::stoi(effect.definition_bindings[variable.name].second);
+					value.as_int[0] = variable.type.is_signed() ?
+						static_cast<int32_t>(std::strtol(bind_it->second.second.c_str(), nullptr, 10)) :
+						static_cast<int32_t>(std::strtoul(bind_it->second.second.c_str(), nullptr, 10));
 					set_uniform_value(variable, value.as_int, variable.type.components());
 				}
 				is_default_value = std::memcmp(value.as_int, variable.initializer_value.as_int, variable.type.components() * sizeof(int)) == 0;
@@ -4763,9 +4775,10 @@ void reshade::runtime::draw_variable_editor()
 			case reshadefx::type::t_float:
 				const float threshold = variable.annotation_as_float("ui_step", 0, 0.001f) * 0.75f + FLT_EPSILON;
 				get_uniform_value(variable, value.as_float, variable.type.components());
-				if (_ui_bind_support && effect.definition_bindings.count(variable.name))
+				if (const auto bind_it = _ui_bind_support ? effect.definition_bindings.find(variable.name) : effect.definition_bindings.end();
+					bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
 				{
-					value.as_float[0] = std::stof(effect.definition_bindings[variable.name].second);
+					value.as_float[0] = std::strtof(bind_it->second.second.c_str(), nullptr);
 					set_uniform_value(variable, value.as_float, variable.type.components());
 				}
 				for (size_t i = 0; is_default_value && i < variable.type.components(); i++)
@@ -4781,9 +4794,10 @@ void reshade::runtime::draw_variable_editor()
 				{
 				case reshadefx::type::t_bool:
 					get_uniform_value(variable, new_value.as_uint, variable.type.components());
-					if (_ui_bind_support && effect.definition_bindings.count(variable.name))
+					if (const auto bind_it = _ui_bind_support ? effect.definition_bindings.find(variable.name) : effect.definition_bindings.end();
+						bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
 					{
-						new_value.as_uint[0] = effect.definition_bindings[variable.name].second == "0" ? 0 : 1;
+						new_value.as_uint[0] = bind_it->second.second == "0" ? 0 : 1;
 						set_uniform_value(variable, reinterpret_cast<bool *>(new_value.as_uint));
 					}
 					for (size_t i = 0; !modified && i < variable.type.components(); i++)
@@ -4792,18 +4806,22 @@ void reshade::runtime::draw_variable_editor()
 				case reshadefx::type::t_int:
 				case reshadefx::type::t_uint:
 					get_uniform_value(variable, new_value.as_int, variable.type.components());
-					if (_ui_bind_support && effect.definition_bindings.count(variable.name))
+					if (const auto bind_it = _ui_bind_support ? effect.definition_bindings.find(variable.name) : effect.definition_bindings.end();
+						bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
 					{
-						new_value.as_int[0] = std::stoi(effect.definition_bindings[variable.name].second);
+						new_value.as_int[0] = variable.type.is_signed() ?
+							static_cast<int32_t>(std::strtol(bind_it->second.second.c_str(), nullptr, 10)) :
+							static_cast<int32_t>(std::strtoul(bind_it->second.second.c_str(), nullptr, 10));
 						set_uniform_value(variable, new_value.as_int, variable.type.components());
 					}
 					modified = std::memcmp(new_value.as_int, value.as_int, variable.type.components() * sizeof(int)) != 0;
 					break;
 				case reshadefx::type::t_float:
 					get_uniform_value(variable, new_value.as_float, variable.type.components());
-					if (_ui_bind_support && effect.definition_bindings.count(variable.name))
+					if (const auto bind_it = _ui_bind_support ? effect.definition_bindings.find(variable.name) : effect.definition_bindings.end();
+						bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
 					{
-						new_value.as_float[0] = std::stof(effect.definition_bindings[variable.name].second);
+						new_value.as_float[0] = std::strtof(bind_it->second.second.c_str(), nullptr);
 						set_uniform_value(variable, new_value.as_float, variable.type.components());
 					}
 					for (size_t i = 0; !modified && i < variable.type.components(); i++)

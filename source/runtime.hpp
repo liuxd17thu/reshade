@@ -228,6 +228,7 @@ namespace reshade
 		void update_texture(texture &texture, uint32_t width, uint32_t height, uint32_t depth, const void *pixels);
 
 		void prune_uniform_bindings(effect &effect);
+		static std::string default_binding_value(const uniform &variable);
 		void reset_uniform_value(uniform &variable);
 
 		void get_uniform_value_data(const uniform &variable, uint8_t *data, size_t size, size_t base_index) const;

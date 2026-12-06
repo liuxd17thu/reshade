@@ -1291,6 +1291,23 @@ void reshade::runtime::reload_current_preset()
 	}
 }
 
+std::string reshade::runtime::default_binding_value(const uniform &variable)
+{
+	switch (variable.type.base)
+	{
+	case reshadefx::type::t_bool:
+		return variable.initializer_value.as_uint[0] ? "1" : "0";
+	case reshadefx::type::t_int:
+		return std::to_string(variable.initializer_value.as_int[0]);
+	case reshadefx::type::t_uint:
+		return std::to_string(variable.initializer_value.as_uint[0]);
+	case reshadefx::type::t_float:
+		return std::to_string(variable.initializer_value.as_float[0]);
+	default:
+		return {};
+	}
+}
+
 void reshade::runtime::save_uniform_edit(uniform &variable, bool queue_reload)
 {
 	if (variable.special != special_uniform::none || variable.annotation_as_uint("nosave"))
@@ -1333,15 +1350,40 @@ void reshade::runtime::save_uniform_edit(uniform &variable, bool queue_reload)
 	}
 
 	const std::string raw_effect_name = effect.source_file.filename().u8string();
-	auto &definitions = _preset_preprocessor_definitions[raw_effect_name];
-	const auto it = std::find_if(definitions.begin(), definitions.end(),
-		[&definition](const auto &entry) { return entry.first == definition; });
-	const bool changed = it == definitions.end() || it->second != text;
-	if (it == definitions.end())
-		definitions.emplace_back(definition, text);
-	else
-		it->second = text;
-	preset.set(raw_effect_name, "PreprocessorDefinitions", definitions);
+	const auto effect_defs_it = _preset_preprocessor_definitions.find(raw_effect_name);
+	bool has_definition = false;
+	std::string current_value;
+	if (effect_defs_it != _preset_preprocessor_definitions.end())
+	{
+		if (const auto it = std::find_if(effect_defs_it->second.begin(), effect_defs_it->second.end(),
+				[&definition](const auto &entry) { return entry.first == definition; });
+			it != effect_defs_it->second.end())
+		{
+			has_definition = true;
+			current_value = it->second;
+		}
+	}
+	if (!has_definition)
+	{
+		if (const auto bind_it = effect.definition_bindings.find(variable.name);
+			bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
+			current_value = bind_it->second.second;
+		else
+			current_value = default_binding_value(variable);
+	}
+
+	const bool changed = current_value != text;
+	if (changed)
+	{
+		auto &definitions = _preset_preprocessor_definitions[raw_effect_name];
+		const auto it = std::find_if(definitions.begin(), definitions.end(),
+			[&definition](const auto &entry) { return entry.first == definition; });
+		if (it == definitions.end())
+			definitions.emplace_back(definition, text);
+		else
+			it->second = text;
+		preset.set(raw_effect_name, "PreprocessorDefinitions", definitions);
+	}
 
 	// Clones share effect-scoped macros, so update their bindings before queuing a recompile.
 	for (size_t index = 0; index < _effects.size(); ++index)
@@ -1475,7 +1517,20 @@ void reshade::runtime::load_current_preset()
 	const bool check_reloads = aurora3_reload || _reload_remaining_effects != 0 && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time);
 	std::unordered_map<std::string, std::unordered_map<std::string, std::string>> existing_ui_bindings;
 
-	for (effect &effect : _effects) {
+	const auto has_external_macro = [&](const std::string &macro_name) -> bool {
+		if (const auto preset_it = preset_preprocessor_definitions.find({});
+			preset_it != preset_preprocessor_definitions.end())
+		{
+			if (std::any_of(preset_it->second.cbegin(), preset_it->second.cend(),
+					[&macro_name](const auto &entry) { return entry.first == macro_name; }))
+				return true;
+		}
+		return std::any_of(_global_preprocessor_definitions.cbegin(), _global_preprocessor_definitions.cend(),
+			[&macro_name](const auto &entry) { return entry.first == macro_name; });
+	};
+
+	for (size_t effect_index = 0; effect_index < _effects.size(); ++effect_index) {
+		effect &effect = _effects[effect_index];
 		const std::string effect_name = effect.source_file.filename().u8string();
 		if (check_reloads && _ui_bind_support && !effect.definition_bindings.empty())
 		{
@@ -1485,48 +1540,47 @@ void reshade::runtime::load_current_preset()
 					bindings.try_emplace(binding.first, binding.second);
 		}
 		preset.get(effect_name, "PreprocessorDefinitions", preset_preprocessor_definitions[effect_name]);
-		// Scan and build ui_binds
+		// Scan and build ui_binds (effect-scoped only; never inherit global or preset-level macros)
 		for (auto &variable : effect.uniforms) {
 			std::string ui_bind_definition { variable.annotation_as_string("ui_bind") };
 			if (ui_bind_definition.empty())
 				continue;
-			std::string data_str = "";
-			if (const auto &match = std::find_if(preset_preprocessor_definitions[""].cbegin(),
-				preset_preprocessor_definitions[""].cend(),
-				[ui_bind_definition](std::pair<std::string, std::string> it) { return it.first == ui_bind_definition; });
-				match != preset_preprocessor_definitions[""].end())
-				data_str = match->second;
-			if (const auto &match = std::find_if(preset_preprocessor_definitions[effect_name].cbegin(),
-					preset_preprocessor_definitions[effect_name].cend(),
-					[ui_bind_definition](std::pair<std::string, std::string> it) { return it.first == ui_bind_definition; });
-				match != preset_preprocessor_definitions[effect_name].end())
-				data_str = match->second;
 
-			if (data_str.empty())
+			std::string data_str;
+			bool has_effect_definition = false;
+			if (const auto match = std::find_if(preset_preprocessor_definitions[effect_name].cbegin(),
+					preset_preprocessor_definitions[effect_name].cend(),
+					[&ui_bind_definition](const std::pair<std::string, std::string> &it) { return it.first == ui_bind_definition; });
+				match != preset_preprocessor_definitions[effect_name].cend() && !match->second.empty())
 			{
-				switch (variable.type.base)
-				{
-					case reshadefx::type::t_bool:
-					{
-						data_str = variable.initializer_value.as_uint[0] ? "1" : "0";
-						break;
-					}
-					case reshadefx::type::t_int:
-					case reshadefx::type::t_uint:
-					{
-						data_str = std::to_string(variable.initializer_value.as_int[0]);
-						break;
-					}
-					case reshadefx::type::t_float:
-					{
-						data_str = std::to_string(variable.initializer_value.as_float[0]);
-						break;
-					}
-				}
+				data_str = match->second;
+				has_effect_definition = true;
+			}
+			else
+			{
+				data_str = default_binding_value(variable);
 			}
 
-			if (!data_str.empty() && !(effect.definition_bindings.count(variable.name) && !effect.definition_bindings[variable.name].second.empty()))
-				effect.definition_bindings[variable.name] = std::pair(ui_bind_definition, data_str);
+			const auto existing_it = effect.definition_bindings.find(variable.name);
+			const bool was_registered = existing_it != effect.definition_bindings.end() && existing_it->second.first == ui_bind_definition;
+			const bool was_bound = was_registered && !existing_it->second.second.empty();
+			if (!was_bound)
+			{
+				// Initial effect compilation runs before ui_bind annotations are discovered, so a same-named
+				// global/preset macro may have shadowed the shader default (including '= MACRO' initializers).
+				// Register the macro with an empty sentinel and recompile once with external macros excluded.
+				if (_ui_bind_support && !effect.skipped && !has_effect_definition && !was_registered && has_external_macro(ui_bind_definition))
+				{
+					effect.definition_bindings[variable.name] = std::pair(ui_bind_definition, std::string());
+					const auto request = std::make_pair(effect_index, size_t(0));
+					if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+						_reload_required_effects.push_back(request);
+				}
+				else if (!data_str.empty())
+				{
+					effect.definition_bindings[variable.name] = std::pair(ui_bind_definition, data_str);
+				}
+			}
 		}
 	}
 
@@ -1548,13 +1602,12 @@ void reshade::runtime::load_current_preset()
 				if (_ui_bind_support && !scope.empty())
 				{
 					// 'save_current_preset' persists active ui_bind values into the preset section without mutating '_preset_preprocessor_definitions'.
-					// Compare against pre-existing bindings so saving and re-reading the same preset does not trigger a full reload.
+					// Only fill 'current_defs' for keys present in 'next_defs', and never backfill missing keys in 'next_defs',
+					// so deleting an effect-scoped ui_bind macro still triggers a reload to recover its shader default.
 					if (const auto it = existing_ui_bindings.find(scope); it != existing_ui_bindings.end())
 						for (const auto &[name, value] : it->second)
-						{
-							current_defs.try_emplace(name, value);
-							next_defs.try_emplace(name, value);
-						}
+							if (next_defs.find(name) != next_defs.end())
+								current_defs.try_emplace(name, value);
 				}
 				return current_defs == next_defs;
 			};
@@ -2190,13 +2243,30 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 
 	const std::string effect_name = source_file.filename().u8string();
 
-	std::vector<std::pair<std::string, std::string>> preprocessor_definitions = _global_preprocessor_definitions;
-
 	effect &effect = _effects[effect_index];
+
+	const auto is_ui_bind_macro = [this, &effect](const std::string &macro_name) {
+		return _ui_bind_support && std::any_of(effect.definition_bindings.cbegin(), effect.definition_bindings.cend(),
+			[&macro_name](const auto &binding) { return binding.second.first == macro_name; });
+	};
+
+	std::vector<std::pair<std::string, std::string>> preprocessor_definitions;
+	preprocessor_definitions.reserve(_global_preprocessor_definitions.size());
+	for (const auto &definition : _global_preprocessor_definitions)
+		if (!is_ui_bind_macro(definition.first))
+			preprocessor_definitions.push_back(definition);
+
 	// Insert preset preprocessor definitions before global ones, so that if there are duplicates, the preset ones are used (since 'add_macro_definition' succeeds only for the first occurance)
 	if (const auto preset_it = _preset_preprocessor_definitions.find({});
 		preset_it != _preset_preprocessor_definitions.end())
-		preprocessor_definitions.insert(preprocessor_definitions.begin(), preset_it->second.cbegin(), preset_it->second.cend());
+	{
+		std::vector<std::pair<std::string, std::string>> preset_definitions;
+		preset_definitions.reserve(preset_it->second.size());
+		for (const auto &definition : preset_it->second)
+			if (!is_ui_bind_macro(definition.first))
+				preset_definitions.push_back(definition);
+		preprocessor_definitions.insert(preprocessor_definitions.begin(), preset_definitions.cbegin(), preset_definitions.cend());
+	}
 	if (const auto preset_it = _preset_preprocessor_definitions.find(effect_name);
 		preset_it != _preset_preprocessor_definitions.end())
 		preprocessor_definitions.insert(preprocessor_definitions.begin(), preset_it->second.cbegin(), preset_it->second.cend());
@@ -2401,7 +2471,7 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 				if (_ui_bind_support)
 				{
 					auto it = std::find_if(effect.definition_bindings.begin(), effect.definition_bindings.end(),
-						[&definition](const auto &b) { return b.second.first == definition.first; });
+						[&definition](const auto &b) { return b.second.first == definition.first && !b.second.second.empty(); });
 					if (it != effect.definition_bindings.end())
 						continue;
 				}
@@ -2423,6 +2493,8 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 			{
 				// Add bound macros to the list assigned to the effect below
 				for (const auto &bind_pair : effect.definition_bindings) {
+					if (bind_pair.second.second.empty())
+						continue;
 					if (auto it = std::find_if(preprocessor_definitions.begin(), preprocessor_definitions.end(),
 						[&bind_pair](const auto &definition) { return bind_pair.second.first == definition.first; }); it != preprocessor_definitions.end())
 						preprocessor_definitions.erase(it);
@@ -5341,7 +5413,9 @@ void reshade::runtime::prune_uniform_bindings(effect &effect)
 		return;
 
 	const std::string effect_name = effect.source_file.filename().u8string();
-	bool modified = false;
+	std::vector<std::pair<std::string, std::string>> preset_definitions;
+	bool preset_definitions_loaded = false;
+	bool preset_modified = false;
 	for (auto it = effect.definition_bindings.begin(); it != effect.definition_bindings.end();)
 	{
 		if (std::any_of(effect.uniforms.begin(), effect.uniforms.end(),
@@ -5359,16 +5433,43 @@ void reshade::runtime::prune_uniform_bindings(effect &effect)
 		});
 		if (!still_bound)
 		{
-			auto &definitions = _preset_preprocessor_definitions[effect_name];
-			definitions.erase(std::remove_if(definitions.begin(), definitions.end(),
-				[&](const auto &definition) { return definition.first == it->second.first; }), definitions.end());
+			if (const auto defs_it = _preset_preprocessor_definitions.find(effect_name);
+				defs_it != _preset_preprocessor_definitions.end())
+			{
+				auto &definitions = defs_it->second;
+				if (const auto removed = std::remove_if(definitions.begin(), definitions.end(),
+						[&](const auto &definition) { return definition.first == it->second.first; });
+					removed != definitions.end())
+				{
+					definitions.erase(removed, definitions.end());
+				}
+			}
+
+			// 'save_current_preset' can persist default ui_bind values into the working preset without mutating
+			// '_preset_preprocessor_definitions', so prune the working preset's definitions list directly as well.
+			if (!preset_definitions_loaded)
+			{
+				current_preset().get(effect_name, "PreprocessorDefinitions", preset_definitions);
+				preset_definitions_loaded = true;
+			}
+			if (const auto removed = std::remove_if(preset_definitions.begin(), preset_definitions.end(),
+					[&](const auto &definition) { return definition.first == it->second.first; });
+				removed != preset_definitions.end())
+			{
+				preset_definitions.erase(removed, preset_definitions.end());
+				preset_modified = true;
+			}
 		}
 		it = effect.definition_bindings.erase(it);
-		modified = true;
 	}
 
-	if (modified)
-		current_preset().set(effect_name, "PreprocessorDefinitions", _preset_preprocessor_definitions[effect_name]);
+	if (preset_modified)
+	{
+		if (!preset_definitions.empty())
+			current_preset().set(effect_name, "PreprocessorDefinitions", preset_definitions);
+		else
+			current_preset().remove_key(effect_name, "PreprocessorDefinitions");
+	}
 }
 
 void reshade::runtime::reset_uniform_value(uniform &variable)
