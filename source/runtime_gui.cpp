@@ -2091,13 +2091,12 @@ void reshade::runtime::draw_gui_home()
 			resolve_path(_file_selection_path, ec);
 
 			// Check that this is actually a valid preset file
-			if (ini_file::load_cache(_file_selection_path).has({}, "Techniques"))
+			if (ini_file(_file_selection_path).has({}, "Techniques"))
 			{
 				reload_preset = read_preset(_file_selection_path);
 			}
 			else
 			{
-				ini_file::clear_cache(_file_selection_path);
 				ImGui::OpenPopup("##preseterror");
 			}
 		}
@@ -2128,7 +2127,7 @@ void reshade::runtime::draw_gui_home()
 				{
 					reload_preset =
 						file_type == std::filesystem::file_type::not_found ||
-						ini_file::load_cache(new_preset_path).has({}, "Techniques");
+						ini_file(new_preset_path).has({}, "Techniques");
 
 					if (file_type == std::filesystem::file_type::not_found)
 					{
@@ -4161,8 +4160,7 @@ void reshade::runtime::draw_variable_editor()
 					ImGui::SameLine(content_region_width * 0.66666666f, button_spacing);
 					ImGui::TextUnformatted(_("Value"));
 
-					if (&type.modified == &preset_modified)
-						ImGui::BeginDisabled(!_auto_save_preset);
+					ImGui::BeginDisabled(is_loading() || _is_in_preset_transition);
 
 					for (auto it = type.definitions.begin(); it != type.definitions.end();)
 					{
@@ -4208,8 +4206,7 @@ void reshade::runtime::draw_variable_editor()
 					if (ImGui::Button(ICON_FK_PLUS, ImVec2(button_size, 0)))
 						type.definitions.emplace_back();
 
-					if (&type.modified == &preset_modified)
-						ImGui::EndDisabled();
+					ImGui::EndDisabled();
 
 					ImGui::EndTabItem();
 				}
@@ -4310,16 +4307,18 @@ void reshade::runtime::draw_variable_editor()
 			{
 				// Init Textbox content
 				preset.get(effect_name, section);
-				if (_aurora_feature == 4 && raw_effect_name != effect_name && !effect.definition_bindings.empty())
+				if (_aurora_feature == 4 && raw_effect_name != effect_name)
 				{
-					// Get ui_bind uniforms from base
+					// Get ui_bind uniforms and shared preprocessor definitions from base section
 					for (const auto &bind : effect.definition_bindings)
 					{
 						std::string dat;
 						if (preset.get(raw_effect_name, bind.first, dat))
 							section[bind.first] = { dat };
-						preset.get(raw_effect_name, "PreprocessorDefinitions", section["PreprocessorDefinitions"]);
 					}
+					std::vector<std::string> base_pp;
+					if (preset.get(raw_effect_name, "PreprocessorDefinitions", base_pp))
+						section["PreprocessorDefinitions"] = std::move(base_pp);
 				}
 				preset.export_section(section, preset_section_text);
 			}
@@ -4352,36 +4351,134 @@ void reshade::runtime::draw_variable_editor()
 
 				preset.import_section(lines, section);
 
-				if (section.count("PreprocessorDefinitions"))
+				std::vector<std::pair<std::string, std::string>> old_pp;
+				preset.get(raw_effect_name, "PreprocessorDefinitions", old_pp);
+
+				std::vector<std::pair<std::string, std::string>> updated_pp;
+				if (const auto pp_it = section.find("PreprocessorDefinitions"); pp_it != section.end())
 				{
-					auto &new_pp = section["PreprocessorDefinitions"];
-					std::vector<std::string> raw_effect_pp;
-					preset.get(raw_effect_name, "PreprocessorDefinitions", raw_effect_pp);
-					if (!((raw_effect_pp.size() == new_pp.size()) && std::equal(new_pp.begin(), new_pp.end(), raw_effect_pp.begin())))
+					for (const std::string &entry : pp_it->second)
 					{
-						_uniform_binding_updated = effect_index;
+						if (entry.empty())
+							continue;
+						if (const size_t eq = entry.find('='); eq != std::string::npos)
+							updated_pp.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
+						else
+							updated_pp.emplace_back(entry, std::string());
 					}
-					// Base Flair <<-- Preprocessor Text
-					preset.set(raw_effect_name, "PreprocessorDefinitions", section["PreprocessorDefinitions"]);
+					section.erase(pp_it);
+				}
+				else if (!effect.dup_id.empty())
+				{
+					// GShade 3 clones do not display the shared PreprocessorDefinitions key; preserve base definitions.
+					updated_pp = old_pp;
 				}
 
-				for (auto &bind : effect.definition_bindings)
+				bool bindings_changed = false;
+				if (_ui_bind_support)
 				{
-					if (section.count(bind.first)) // base flair <- Section Text
+					for (auto &bind : effect.definition_bindings)
 					{
-						bind.second.second = section.at(bind.first).empty() ? "" : section.at(bind.first)[0];
-						if (raw_effect_name != effect_name) // flair?
+						const std::string &var_name = bind.first;
+						const std::string &macro_name = bind.second.first;
+						const std::string prev_val = bind.second.second;
+
+						const auto pp_match = std::find_if(updated_pp.begin(), updated_pp.end(),
+							[&macro_name](const auto &entry) { return entry.first == macro_name; });
+
+						if (const auto val_it = section.find(var_name); val_it != section.end())
 						{
-							preset.set(raw_effect_name, bind.first, section.at(bind.first));
-							section.erase(bind.first);
+							// When both uniform and PreprocessorDefinitions are edited, uniform value takes precedence.
+							const std::string new_val = val_it->second.empty() ? std::string() : val_it->second[0];
+							bind.second.second = new_val;
+
+							if (new_val.empty())
+							{
+								if (pp_match != updated_pp.end())
+									updated_pp.erase(pp_match);
+							}
+							else if (pp_match != updated_pp.end())
+								pp_match->second = new_val;
+							else
+								updated_pp.emplace_back(macro_name, new_val);
+
+							if (raw_effect_name != effect_name)
+							{
+								preset.set(raw_effect_name, var_name, val_it->second);
+								if (_aurora_feature == 4)
+									section.erase(val_it);
+							}
 						}
+						else if (pp_match != updated_pp.end() && !pp_match->second.empty())
+						{
+							bind.second.second = pp_match->second;
+							if (raw_effect_name != effect_name)
+								preset.set(raw_effect_name, var_name, pp_match->second);
+						}
+						else
+						{
+							bind.second.second.clear();
+							if (_aurora_feature == 4 && raw_effect_name != effect_name)
+								preset.remove_key(raw_effect_name, var_name);
+						}
+
+						if (bind.second.second != prev_val)
+							bindings_changed = true;
 					}
 				}
 
 				preset.remove_section(effect_name);
-				preset.set(effect_name, section);
+				if (!section.empty())
+					preset.set(effect_name, section);
 
-				preset.get(raw_effect_name, "PreprocessorDefinitions", _preset_preprocessor_definitions[raw_effect_name]);
+				if (!updated_pp.empty())
+				{
+					preset.set(raw_effect_name, "PreprocessorDefinitions", updated_pp);
+					_preset_preprocessor_definitions[raw_effect_name] = updated_pp;
+				}
+				else
+				{
+					preset.remove_key(raw_effect_name, "PreprocessorDefinitions");
+					_preset_preprocessor_definitions.erase(raw_effect_name);
+				}
+
+				// GShade 3 clones share effect-scoped preprocessor definitions and ui_bind macros under raw_effect_name.
+				if (_aurora_feature == 3 && (bindings_changed || updated_pp != old_pp))
+				{
+					for (size_t related_index = 0; related_index < _effects.size(); ++related_index)
+					{
+						if (related_index == effect_index || _effects[related_index].source_file != effect.source_file)
+							continue;
+						auto &related = _effects[related_index];
+						if (_ui_bind_support)
+						{
+							const std::string related_section = raw_effect_name + build_postfix(related, _aurora_feature);
+							for (auto &related_bind : related.definition_bindings)
+							{
+								const auto src_bind = effect.definition_bindings.find(related_bind.first);
+								if (src_bind != effect.definition_bindings.end())
+								{
+									related_bind.second.second = src_bind->second.second;
+									if (!src_bind->second.second.empty())
+										preset.set(related_section, related_bind.first, src_bind->second.second);
+									else
+										preset.remove_key(related_section, related_bind.first);
+								}
+								else
+								{
+									related_bind.second.second.clear();
+								}
+							}
+						}
+						if (!related.skipped)
+						{
+							const auto request = std::make_pair(related_index, size_t(0));
+							if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+								_reload_required_effects.push_back(request);
+						}
+					}
+				}
+
 				reload_effect(_preset_section_editing);
 
 				if (preset_section_modified)
@@ -4423,16 +4520,60 @@ void reshade::runtime::draw_variable_editor()
 				auto &preset = current_preset();
 				auto origin_preset = ini_file(_current_preset_path);
 				std::unordered_map<std::string, std::vector<std::string>> section;
-				origin_preset.get(effect_name, section);
+				const bool has_origin_section = origin_preset.get(effect_name, section);
 
 				preset.remove_section(effect_name);
-				effect.definition_bindings.clear();
-				preset.set(effect_name, section);
-				if (const auto preset_it = _preset_preprocessor_definitions.find(effect_name);
-					preset_it != _preset_preprocessor_definitions.end())
+				if (has_origin_section)
+					preset.set(effect_name, section);
+				if (_aurora_feature == 4 && raw_effect_name != effect_name)
+					effect.flair_touched = has_origin_section;
+
+				// GShade 3 clones share effect-scoped preprocessor definitions under raw_effect_name;
+				// reverting a clone only restores its own section.
+				if (effect.dup_id.empty())
 				{
-					preset_it->second.clear();
-					origin_preset.get(effect_name, "PreprocessorDefinitions", preset_it->second);
+					effect.definition_bindings.clear();
+					if (_aurora_feature == 3)
+					{
+						for (size_t related_index = 0; related_index < _effects.size(); ++related_index)
+						{
+							if (related_index == effect_index || _effects[related_index].source_file != effect.source_file)
+								continue;
+							_effects[related_index].definition_bindings.clear();
+							if (!_effects[related_index].skipped)
+							{
+								const auto request = std::make_pair(related_index, size_t(0));
+								if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+									_reload_required_effects.push_back(request);
+							}
+						}
+					}
+
+					std::vector<std::pair<std::string, std::string>> origin_pp;
+					if (origin_preset.get(raw_effect_name, "PreprocessorDefinitions", origin_pp))
+					{
+						_preset_preprocessor_definitions[raw_effect_name] = std::move(origin_pp);
+						preset.set(raw_effect_name, "PreprocessorDefinitions", _preset_preprocessor_definitions[raw_effect_name]);
+					}
+					else
+					{
+						_preset_preprocessor_definitions.erase(raw_effect_name);
+						preset.remove_key(raw_effect_name, "PreprocessorDefinitions");
+					}
+
+					if (raw_effect_name != effect_name)
+					{
+						for (const uniform &variable_it : effect.uniforms)
+						{
+							if (variable_it.annotation_as_string("ui_bind").empty())
+								continue;
+							std::vector<std::string> origin_val;
+							if (origin_preset.get(raw_effect_name, variable_it.name, origin_val))
+								preset.set(raw_effect_name, variable_it.name, origin_val);
+							else
+								preset.remove_key(raw_effect_name, variable_it.name);
+						}
+					}
 				}
 				reload_effect(effect_index);
 			}
@@ -4833,15 +4974,7 @@ void reshade::runtime::draw_variable_editor()
 				if (ImGui::Button(ICON_FK_UNDO " " + _("Reset to default"), ImVec2(18.0f * ImGui::GetFontSize(), 0)))
 				{
 					modified = true;
-					if (_ui_bind_support && effect.definition_bindings.count(variable.name))
-					{
-						reset_uniform_value(variable);
-						save_uniform_edit(variable, false);
-						_uniform_binding_updated = effect_index;
-						force_reload_effect = true;
-					}
-					else
-						reset_uniform_value(variable);
+					reset_uniform_value(variable);
 					ImGui::CloseCurrentPopup();
 				}
 
@@ -4854,15 +4987,7 @@ void reshade::runtime::draw_variable_editor()
 				if (ImGui::SmallButton(ICON_FK_UNDO))
 				{
 					modified = true;
-					if (_ui_bind_support && effect.definition_bindings.count(variable.name))
-					{
-						reset_uniform_value(variable);
-						save_uniform_edit(variable, false);
-						_uniform_binding_updated = effect_index;
-						force_reload_effect = true;
-					}
-					else
-						reset_uniform_value(variable);
+					reset_uniform_value(variable);
 				}
 			}
 
