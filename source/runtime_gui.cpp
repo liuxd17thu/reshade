@@ -304,19 +304,42 @@ void reshade::runtime::build_font_atlas()
 
 bool reshade::runtime::set_auto_save_preset(bool enabled)
 {
+	if (is_loading())
+	{
+		_pending_auto_save_preset = enabled;
+		return false;
+	}
+	_pending_auto_save_preset.reset();
+
+	if (_preset_auto_save_protected)
+	{
+		_auto_save_preset = enabled;
+		return true;
+	}
+
 	if (enabled == _auto_save_preset)
 		return true;
 
 	if (!enabled)
 	{
-		// Snapshot before flushing, so even a failed write cannot lose the accepted edits.
-		auto preset = std::make_unique<ini_file>(_current_preset_path);
-		preset->copy_contents_from(current_preset());
-		_working_preset = std::move(preset);
+		if (!_working_preset)
+		{
+			// Snapshot before flushing, so even a failed write cannot lose the accepted edits.
+			auto preset = std::make_unique<ini_file>(_current_preset_path);
+			preset->copy_contents_from(current_preset(), false);
+			_working_preset = std::move(preset);
+		}
 		_auto_save_preset = false;
-		_preset_save_successful = ini_file::flush_cache(_current_preset_path);
+		_preset_save_successful = ini_file::find_cache(_current_preset_path) ? ini_file::flush_cache(_current_preset_path) : true;
 		_preset_is_modified |= !_preset_save_successful;
 		return _preset_save_successful;
+	}
+
+	if (!_working_preset)
+	{
+		_auto_save_preset = true;
+		_preset_is_modified = false;
+		return true;
 	}
 
 	// Do not publish private edits to the shared cache unless the write succeeds.
@@ -327,16 +350,34 @@ bool reshade::runtime::set_auto_save_preset(bool enabled)
 		_preset_is_modified = true;
 		return false;
 	}
-	ini_file::load_cache(_current_preset_path).copy_contents_from(output);
+	ini_file::load_cache(_current_preset_path).copy_contents_from(output, false);
 	_working_preset.reset();
 	_auto_save_preset = true;
 	_preset_is_modified = false;
 	return true;
 }
 
+void reshade::runtime::enable_preset_protection()
+{
+	// May be called from 'load_current_preset' during 'update_effects' right after compilation workers have been joined
+	// (screenshot/texture-save workers may still live in '_worker_threads' and do not read the active preset).
+	assert(!is_loading() || _reload_remaining_effects == 0);
+
+	_preset_auto_save_protected = true;
+	if (_working_preset)
+		return;
+
+	// Isolate the mismatched preset in a private working copy without altering the user's 'AutoSavePreset' preference.
+	auto preset = std::make_unique<ini_file>(_current_preset_path);
+	preset->copy_contents_from(current_preset(), false);
+	_working_preset = std::move(preset);
+}
+
 bool reshade::runtime::commit_current_preset(bool clean)
 {
-	assert(!is_loading() && !_is_in_preset_transition);
+	if (is_loading() || _is_in_preset_transition)
+		return false;
+
 	ini_file output(_current_preset_path);
 	output.copy_contents_from(current_preset());
 	if (clean)
@@ -352,19 +393,19 @@ bool reshade::runtime::commit_current_preset(bool clean)
 		_preset_is_modified = true;
 		return false;
 	}
-	current_preset().copy_contents_from(output);
+	current_preset().copy_contents_from(output, false);
 	if (_working_preset)
 		if (ini_file *cached = ini_file::find_cache(_current_preset_path))
-			cached->copy_contents_from(output);
+			cached->copy_contents_from(output, false);
 	_preset_is_modified = false;
 	return true;
 }
 
-void reshade::runtime::load_config_gui(const ini_file &config)
+void reshade::runtime::load_config_gui(const ini_file &config, bool apply_auto_save)
 {
 	bool auto_save = _auto_save_preset;
 	config.get("OVERLAY", "AutoSavePreset", auto_save);
-	if (_is_initialized)
+	if (_is_initialized && apply_auto_save)
 		set_auto_save_preset(auto_save);
 	else
 		_auto_save_preset = auto_save;
@@ -484,7 +525,7 @@ void reshade::runtime::load_config_gui(const ini_file &config)
 }
 void reshade::runtime::save_config_gui(ini_file &config) const
 {
-	config.set("OVERLAY", "AutoSavePreset", _auto_save_preset);
+	config.set("OVERLAY", "AutoSavePreset", _pending_auto_save_preset.value_or(_auto_save_preset));
 	config.set("INPUT", "KeyOverlay", _overlay_key_data);
 	config.set("INPUT", "KeyFPS", _fps_key_data);
 	config.set("INPUT", "KeyFrametime", _frametime_key_data);
@@ -1930,25 +1971,35 @@ void reshade::runtime::draw_gui_home()
 
 		ImGui::SameLine();
 
-		// Cannot save in performance mode, since there are no variables to retrieve values from then
-		ImGui::BeginDisabled(_performance_mode || _is_in_preset_transition);
+		// Cannot save while loading or in performance mode, since workers may read the preset or variables are unavailable
+		ImGui::BeginDisabled(is_loading() || _performance_mode || _is_in_preset_transition);
 
-		const bool was_auto_save_preset = _auto_save_preset;
-		bool auto_save_preset = _auto_save_preset;
+		const bool was_auto_save_active = is_auto_save_active();
+		bool auto_save_active = was_auto_save_active;
 
+		ImGui::BeginDisabled(_preset_auto_save_protected);
 		if (imgui::toggle_button(
-				(was_auto_save_preset ? _("Auto Save on") : _("Auto Save")) + "###auto_save",
-				auto_save_preset,
-				button_width - (button_spacing + button_height) * (was_auto_save_preset ? 3 : 4)))
+				(was_auto_save_active ? _("Auto Save on") : _("Auto Save")) + "###auto_save",
+				auto_save_active,
+				button_width - (button_spacing + button_height) * (was_auto_save_active ? 3 : 4)))
 		{
-			set_auto_save_preset(auto_save_preset);
+			set_auto_save_preset(auto_save_active);
 			save_config();
 		}
+		ImGui::EndDisabled();
 
-		ImGui::SetItemTooltip(_("Save current preset automatically on every modification."));
+		if (_preset_auto_save_protected)
+		{
+			if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+				ImGui::SetTooltip(_("Auto save is temporarily disabled because this preset does not match the current AuroraShade feature setting."));
+		}
+		else
+		{
+			ImGui::SetItemTooltip(_("Save current preset automatically on every modification."));
+		}
 
 		ImGui::SameLine(0, button_spacing);
-		if (!was_auto_save_preset)
+		if (!was_auto_save_active)
 		{
 			ImGui::BeginDisabled(!_preset_is_modified);
 
@@ -1964,7 +2015,7 @@ void reshade::runtime::draw_gui_home()
 			ImGui::SameLine(0, button_spacing);
 		}
 
-		const auto save_and_clean_preset = _auto_save_preset || (_imgui_context->IO.KeyCtrl || _imgui_context->IO.KeyShift);
+		const auto save_and_clean_preset = is_auto_save_active() || (_imgui_context->IO.KeyCtrl || _imgui_context->IO.KeyShift);
 
 		const auto button_height2 = (_aurora_feature == 4) ? (2 * button_height + _imgui_context->Style.ItemSpacing.y) : button_height;
 		if (ImGui::ButtonEx(ICON_FK_FLOPPY, ImVec2(button_height, button_height2), ImGuiButtonFlags_NoNavFocus))
@@ -2026,7 +2077,15 @@ void reshade::runtime::draw_gui_home()
 		}
 
 		ImGui::SetNextWindowPos(browse_button_pos + ImVec2(-_imgui_context->Style.WindowPadding.x, ImGui::GetFrameHeightWithSpacing()));
-		if (imgui::file_dialog("##browse", _file_selection_path, std::max(browse_button_width, 24.0f * ImGui::GetFontSize()), { L".ini", L".txt" }, { _config_path, g_reshade_base_path / L"ReShade.ini" }))
+		if (is_loading())
+		{
+			if (ImGui::BeginPopup("##browse"))
+			{
+				ImGui::CloseCurrentPopup();
+				ImGui::EndPopup();
+			}
+		}
+		else if (imgui::file_dialog("##browse", _file_selection_path, std::max(browse_button_width, 24.0f * ImGui::GetFontSize()), { L".ini", L".txt" }, { _config_path, g_reshade_base_path / L"ReShade.ini" }))
 		{
 			std::error_code ec;
 			resolve_path(_file_selection_path, ec);
@@ -2045,6 +2104,7 @@ void reshade::runtime::draw_gui_home()
 
 		if (ImGui::BeginPopup("##create"))
 		{
+			ImGui::BeginDisabled(is_loading());
 			ImGui::Checkbox(_("Inherit current preset"), &_inherit_current_preset);
 
 			if (!_inherit_current_preset)
@@ -2054,7 +2114,7 @@ void reshade::runtime::draw_gui_home()
 				ImGui::SetKeyboardFocusHere();
 
 			char preset_name[260] = "";
-			if (ImGui::InputText(_("Preset name"), preset_name, sizeof(preset_name), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter, &is_invalid_filename_element) && preset_name[0] != '\0')
+			if (ImGui::InputText(_("Preset name"), preset_name, sizeof(preset_name), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter, &is_invalid_filename_element) && preset_name[0] != '\0' && !is_loading())
 			{
 				std::filesystem::path new_preset_path = _current_preset_path.parent_path() / std::filesystem::u8path(preset_name);
 				if (new_preset_path.extension() != L".ini" && new_preset_path.extension() != L".txt")
@@ -2096,6 +2156,7 @@ void reshade::runtime::draw_gui_home()
 				}
 			}
 
+			ImGui::EndDisabled();
 			ImGui::EndPopup();
 		}
 
@@ -2495,11 +2556,29 @@ void reshade::runtime::draw_gui_home()
 
 		if (ImGui::Button((ICON_FK_REFRESH " " + _("Reload").data).c_str(), ImVec2(-button_width, 0)))
 		{
-			load_config(); // Reload configuration too, retaining the active preset path
+			const bool prev_auto_save = _auto_save_preset;
+			load_config(false); // Reload configuration without prematurely committing or discarding an isolated working copy
+			const bool loaded_auto_save = _auto_save_preset;
 
 			if (!_no_effect_cache && (_imgui_context->IO.KeyCtrl || _imgui_context->IO.KeyShift))
 				clear_effect_cache();
-			reload_current_preset();
+
+			if (is_loading())
+			{
+				_auto_save_preset = prev_auto_save;
+				_pending_auto_save_preset = loaded_auto_save;
+				_pending_preset_path = _current_preset_path;
+			}
+			else if (read_preset(_current_preset_path))
+			{
+				_is_in_preset_transition = false;
+				reload_effects();
+			}
+			else
+			{
+				// Preserve previous auto-save mode (and existing working copy/cache) when flushing or reading the preset failed.
+				_auto_save_preset = prev_auto_save;
+			}
 		}
 
 		ImGui::SetItemTooltip(_("Reload all effects (can hold 'Ctrl' while clicking to clear the effect cache before loading)."));
@@ -4041,7 +4120,7 @@ void reshade::runtime::draw_variable_editor()
 	static std::string preset_section_text = "\0";
 	static bool preset_section_modified = false;
 
-	ImGui::BeginDisabled(_is_in_preset_transition);
+	ImGui::BeginDisabled(is_loading() || _is_in_preset_transition);
 
 	const ImVec2 popup_pos = ImGui::GetCursorScreenPos() + ImVec2(std::max(0.f, ImGui::GetContentRegionAvail().x * 0.5f - 200.0f), ImGui::GetFrameHeightWithSpacing());
 
@@ -4263,7 +4342,7 @@ void reshade::runtime::draw_variable_editor()
 				_preset_section_editing = std::numeric_limits<size_t>::max();
 			}
 
-			if (ImGui::Button((ICON_FK_OK"##" + effect_name).c_str(), ImVec2(edit_button_width, 3.5f * ImGui::GetFontSize())))
+			if (ImGui::Button((ICON_FK_OK"##" + effect_name).c_str(), ImVec2(edit_button_width, 3.5f * ImGui::GetFontSize())) && !is_loading())
 			{
 				auto ss = std::stringstream(preset_section_text);
 				std::vector<std::string> lines {}; std::string tmp;
@@ -4335,9 +4414,9 @@ void reshade::runtime::draw_variable_editor()
 		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(_imgui_context->Style.FramePadding.x, 0));
 		ImGui::BeginGroup();
 #ifdef AURORA_PRO
-		if (!_auto_save_preset)
+		if (!is_auto_save_active())
 		{
-			if (imgui::confirm_button(reset_to_preset_button_label.c_str(), reset_button_width, _("Do you really want to revert all values in '%s' to original preset?"), effect_name.c_str()))
+			if (imgui::confirm_button(reset_to_preset_button_label.c_str(), reset_button_width, _("Do you really want to revert all values in '%s' to original preset?"), effect_name.c_str()) && !is_loading())
 			{
 				preset_section_modified = false;
 
@@ -4363,7 +4442,7 @@ void reshade::runtime::draw_variable_editor()
 		if (imgui::confirm_button(
 				ICON_FK_UNDO " " + _("Reset all to default"),
 				reset_button_width,
-				_("Do you really want to reset all values in '%s' to their defaults?").data.c_str(), effect_name.c_str()))
+				_("Do you really want to reset all values in '%s' to their defaults?").data.c_str(), effect_name.c_str()) && !is_loading())
 		{
 			// Reset all uniform variables
 			for (uniform &variable_it : effect.uniforms)
@@ -4407,7 +4486,7 @@ void reshade::runtime::draw_variable_editor()
 		std::string edit_effect_label = ICON_FK_PENCIL "###";
 		edit_effect_label += effect_name;
 
-		const auto edit_button_height = _auto_save_preset ? 0.0f : (2.0f * _font_size + _imgui_context->Style.ItemSpacing.y);
+		const auto edit_button_height = is_auto_save_active() ? 0.0f : (2.0f * _font_size + _imgui_context->Style.ItemSpacing.y);
 		if (ImGui::Button(edit_effect_label.c_str(), ImVec2(edit_button_width, edit_button_height)))
 		{
 			preset_section_modified = false;
@@ -4939,28 +5018,37 @@ void reshade::runtime::draw_variable_editor()
 			mark_preset_modified();
 			save_current_preset();
 
-			const bool reload_successful_before = _last_reload_successful;
-
-			// Reload current effect file
-			if (!reload_effect(effect_index) && modified_definition != std::vector<std::pair<std::string, std::string>>::iterator())
+			if (is_loading())
 			{
-				// The preprocessor definition that was just modified caused the effect to not compile, so reset to default and try again
-				effect_definitions.erase(modified_definition);
-
-				if (reload_effect(effect_index))
-				{
-					_last_reload_successful = reload_successful_before;
-					ImGui::OpenPopup("##pperror"); // Notify the user about this
-
-					// Update preset again now, so that the removed preprocessor definition does not reappear on a reload
-					// The preset is actually loaded again next frame to update the technique status (see 'update_effects'), so cannot use 'save_current_preset' here
-					current_preset().set(raw_effect_name, "PreprocessorDefinitions", effect_definitions);
-				}
+				const auto request = std::make_pair(effect_index, size_t(0));
+				if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+					_reload_required_effects.push_back(request);
 			}
+			else
+			{
+				const bool reload_successful_before = _last_reload_successful;
 
-			// Reloading an effect file invalidates all textures, but the statistics window may already have drawn references to those, so need to reset it
-			if (ImGuiWindow *const statistics_window = ImGui::FindWindowByName("###statistics"))
-				statistics_window->DrawList->CmdBuffer.clear();
+				// Reload current effect file
+				if (!reload_effect(effect_index) && modified_definition != std::vector<std::pair<std::string, std::string>>::iterator())
+				{
+					// The preprocessor definition that was just modified caused the effect to not compile, so reset to default and try again
+					effect_definitions.erase(modified_definition);
+
+					if (reload_effect(effect_index))
+					{
+						_last_reload_successful = reload_successful_before;
+						ImGui::OpenPopup("##pperror"); // Notify the user about this
+
+						// Update preset again now, so that the removed preprocessor definition does not reappear on a reload
+						// The preset is actually loaded again next frame to update the technique status (see 'update_effects'), so cannot use 'save_current_preset' here
+						current_preset().set(raw_effect_name, "PreprocessorDefinitions", effect_definitions);
+					}
+				}
+
+				// Reloading an effect file invalidates all textures, but the statistics window may already have drawn references to those, so need to reset it
+				if (ImGuiWindow *const statistics_window = ImGui::FindWindowByName("###statistics"))
+					statistics_window->DrawList->CmdBuffer.clear();
+			}
 		}
 	}
 
@@ -5364,11 +5452,13 @@ void reshade::runtime::draw_technique_editor()
 					save_current_preset();
 				}
 
+				ImGui::BeginDisabled(is_loading());
 				if (ImGui::Button(ICON_FK_REFRESH "##reload_effect", ImVec2(18.0f * ImGui::GetFontSize(), 0)))
 				{
 					reload_effect(tech.effect_index);
 					ImGui::CloseCurrentPopup();
 				}
+				ImGui::EndDisabled();
 
 				const bool is_not_top = index > 0;
 				const bool is_not_bottom = index < _technique_sorting.size() - 1;
@@ -5419,8 +5509,10 @@ void reshade::runtime::draw_technique_editor()
 						bool flair_selected = false;
 
 						const std::string import_str = ICON_FK_DOWNLOAD" " + _("Import");
+						ImGui::BeginDisabled(is_loading());
 						if (ImGui::Button(import_str.c_str(), ImVec2(4.5f * ImGui::GetFontSize(), ImGui::GetFrameHeight())))
 							ImGui::OpenPopup("##SelectFrom");
+						ImGui::EndDisabled();
 						ImGui::SetNextWindowSize(ImVec2(9.0f * ImGui::GetFontSize() + _imgui_context->Style.ItemInnerSpacing.x + 2.0f, 0));
 						ImGui::SetNextWindowPos(select_flair_pos + ImVec2(-0.5f * _imgui_context->Style.ItemInnerSpacing.x, ImGui::GetFrameHeightWithSpacing()));
 						if (ImGui::BeginPopup("##SelectFrom"))
@@ -5438,8 +5530,10 @@ void reshade::runtime::draw_technique_editor()
 						select_flair_pos = ImGui::GetCursorScreenPos();
 
 						const std::string export_str = ICON_FK_UPLOAD" " + _("Export");
+						ImGui::BeginDisabled(is_loading());
 						if (ImGui::Button(export_str.c_str(), ImVec2(4.5f * ImGui::GetFontSize(), ImGui::GetFrameHeight())))
 							ImGui::OpenPopup("##SelectTo");
+						ImGui::EndDisabled();
 						ImGui::SetNextWindowSize(ImVec2(9.0f * ImGui::GetFontSize() + _imgui_context->Style.ItemInnerSpacing.x + 2.0f, 0));
 						ImGui::SetNextWindowPos(select_flair_pos + ImVec2(-0.5f * _imgui_context->Style.ItemInnerSpacing.x, ImGui::GetFrameHeightWithSpacing()));
 						if (ImGui::BeginPopup("##SelectTo"))
@@ -5454,7 +5548,7 @@ void reshade::runtime::draw_technique_editor()
 						}
 
 						const auto &undirect_flair = _target_flair.substr(1);
-						if (flair_selected && _current_flair != undirect_flair)
+						if (!is_loading() && flair_selected && _current_flair != undirect_flair)
 						{
 							auto &preset = current_preset();
 							const auto &raw_effect_name = effect.source_file.filename().u8string();
@@ -5481,6 +5575,7 @@ void reshade::runtime::draw_technique_editor()
 					}
 					if (_current_flair != ":" && _effects[tech.effect_index].flair_touched)
 					{
+						ImGui::BeginDisabled(is_loading());
 						if (ImGui::Button(_("Remove variation"), ImVec2(18.0f * ImGui::GetFontSize(), 0)))
 						{
 							_effects[tech.effect_index].flair_touched = false;
@@ -5490,6 +5585,7 @@ void reshade::runtime::draw_technique_editor()
 							load_current_preset();
 							ImGui::CloseCurrentPopup();
 						}
+						ImGui::EndDisabled();
 					}
 					if(aurora_buttons)
 						ImGui::Separator();

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <array>
+#include <optional>
 
 namespace reshade
 {
@@ -172,7 +173,7 @@ namespace reshade
 
 		void reload_effect_next_frame(const char *effect_name) final;
 
-		void load_config();
+		void load_config(bool apply_auto_save = true);
 		void save_config() const;
 
 	private:
@@ -421,16 +422,20 @@ namespace reshade
 		#pragma endregion
 
 #if RESHADE_GUI
+		bool is_auto_save_active() const { return _auto_save_preset && !_preset_auto_save_protected; }
 		bool set_auto_save_preset(bool enabled);
+		void enable_preset_protection();
 		bool commit_current_preset(bool clean);
 		bool _auto_save_preset = true;
+		bool _preset_auto_save_protected = false;
+		std::optional<bool> _pending_auto_save_preset;
 		void init_gui();
 		bool init_gui_vr();
 		void deinit_gui();
 		void deinit_gui_vr();
 		void build_font_atlas();
 
-		void load_config_gui(const class ini_file &config);
+		void load_config_gui(const class ini_file &config, bool apply_auto_save = true);
 		void save_config_gui(class ini_file &config) const;
 
 		void load_custom_style();

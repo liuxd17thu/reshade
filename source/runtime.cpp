@@ -353,7 +353,7 @@ reshade::runtime::runtime(api::swapchain *swapchain, api::command_queue *graphic
 
 	load_config();
 #if RESHADE_GUI
-	if (!_auto_save_preset)
+	if (!is_auto_save_active())
 #endif
 		_working_preset = std::make_unique<ini_file>(_current_preset_path);
 
@@ -1001,8 +1001,11 @@ void reshade::runtime::on_present()
 #endif
 }
 
-void reshade::runtime::load_config()
+void reshade::runtime::load_config(bool apply_auto_save)
 {
+#if !RESHADE_GUI
+	(void)apply_auto_save;
+#endif
 	const std::filesystem::path active_preset_path = _current_preset_path;
 	const ini_file &config = ini_file::load_cache(_config_path);
 
@@ -1099,7 +1102,7 @@ void reshade::runtime::load_config()
 	if (_is_initialized)
 		_current_preset_path = active_preset_path;
 #if RESHADE_GUI
-	load_config_gui(config);
+	load_config_gui(config, apply_auto_save);
 #endif
 }
 void reshade::runtime::save_config() const
@@ -1249,7 +1252,13 @@ bool reshade::runtime::read_preset(const std::filesystem::path &path)
 	_current_preset_path = path;
 	_pending_preset_path.clear();
 #if RESHADE_GUI
-	if (_auto_save_preset)
+	if (_pending_auto_save_preset.has_value())
+	{
+		_auto_save_preset = *_pending_auto_save_preset;
+		_pending_auto_save_preset.reset();
+	}
+	_preset_auto_save_protected = false;
+	if (is_auto_save_active())
 	{
 		ini_file::clear_cache(path);
 		_working_preset.reset();
@@ -1412,7 +1421,7 @@ void reshade::runtime::load_current_preset()
 		std::vector<std::string> &check_tech_list = sorted_technique_list.empty() ? technique_list : sorted_technique_list;
 		auto tech_it = std::find_if(check_tech_list.begin(), check_tech_list.end(), [](const std::string &it) {
 			auto p = it.rfind('+'), a = it.find('@');
-			return p != std::string::npos && a == std::string::npos && it.substr(p + 1).find('.') == std::string::npos;
+			return p != std::string::npos && a != std::string::npos && p > a && p + 1 < it.size() && it.substr(p + 1).find('.') == std::string::npos;
 		});
 		if (tech_it != check_tech_list.end())
 			return 3;
@@ -1423,7 +1432,7 @@ void reshade::runtime::load_current_preset()
 		_aurora_feature = preset_classify;
 #if RESHADE_GUI
 	else if (preset_classify != 1 && _aurora_feature != preset_classify)
-		set_auto_save_preset(false);
+		enable_preset_protection();
 #endif
 
 	bool aurora3_reload = false;
@@ -1435,7 +1444,7 @@ void reshade::runtime::load_current_preset()
 			// "+" may exist in file name part, e.g. "abc+d_.fx+alter" "abc+d_.fx"
 			// so check if '.'(from ".fx") exists in the potential "dup id"
 			auto p = tech.rfind('+'), a = tech.find('@');
-			if (p == std::string::npos || a == std::string::npos || tech.substr(p + 1).find('.') != std::string::npos)
+			if (p == std::string::npos || a == std::string::npos || p <= a || p + 1 >= tech.size() || tech.substr(p + 1).find('.') != std::string::npos)
 				continue;
 			const std::string dup_id = tech.substr(p + 1);
 			const std::string effect_file = tech.substr(a + 1, p - a - 1);
@@ -4321,6 +4330,17 @@ exit_failure:
 
 void reshade::runtime::update_effects()
 {
+#if RESHADE_GUI
+	const auto apply_pending_auto_save = [this]() {
+		if (_pending_auto_save_preset.has_value() && _pending_preset_path.empty() && !is_loading())
+		{
+			const bool enabled = *_pending_auto_save_preset;
+			_pending_auto_save_preset.reset();
+			set_auto_save_preset(enabled);
+		}
+	};
+#endif
+
 	// A request can also arrive while only GPU resource creation is pending.
 	if (!_pending_preset_path.empty() && !is_loading())
 	{
@@ -4333,7 +4353,14 @@ void reshade::runtime::update_effects()
 			reload_effects();
 			return;
 		}
+#if RESHADE_GUI
+		if (path == _current_preset_path)
+			_pending_auto_save_preset.reset();
+#endif
 	}
+#if RESHADE_GUI
+	apply_pending_auto_save();
+#endif
 
 	// Delay first load to the first render call to avoid loading while the application is still initializing
 	if (_reload_count == 0 && !_no_reload_on_init && _init_time != std::chrono::high_resolution_clock::time_point::max())
@@ -4421,6 +4448,10 @@ void reshade::runtime::update_effects()
 				reload_effects();
 				return;
 			}
+#if RESHADE_GUI
+			if (path == _current_preset_path)
+				_pending_auto_save_preset.reset();
+#endif
 		}
 
 		for (effect &effect : _effects)
@@ -4456,6 +4487,7 @@ void reshade::runtime::update_effects()
 					instance.editor.clear_text();
 			}
 		}
+		apply_pending_auto_save();
 #endif
 		return;
 	}
@@ -4499,6 +4531,11 @@ void reshade::runtime::update_effects()
 		if (permutation.assembly.find(instance.entry_point_name) != permutation.assembly.end())
 			open_code_editor(instance);
 	}
+#endif
+
+#if RESHADE_GUI
+	if (_reload_create_queue.empty())
+		apply_pending_auto_save();
 #endif
 
 #if RESHADE_ADDON

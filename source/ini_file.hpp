@@ -39,11 +39,19 @@ namespace reshade
 		/// <summary>
 		/// Replaces all contents, including removed keys, without changing the destination path.
 		/// </summary>
-		void copy_contents_from(const ini_file &source)
+		void copy_contents_from(const ini_file &source, bool mark_modified = true)
 		{
 			_sections = source._sections;
-			_modified = true;
-			_modified_at = std::filesystem::file_time_type::clock::now();
+			if (mark_modified)
+			{
+				_modified = true;
+				_modified_at = std::filesystem::file_time_type::clock::now();
+			}
+			else
+			{
+				_modified = false;
+				_modified_at = source._modified_at;
+			}
 		}
 
 		/// <summary>
