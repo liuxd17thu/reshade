@@ -5852,7 +5852,24 @@ void reshade::runtime::draw_technique_editor()
 					(tech.enabled || tech.toggle_key_data[0] != 0 || (tech.group_id > 0 && tech.group_id <= 8));
 			});
 		if (!has_active_clone)
+		{
 			_preset_preprocessor_definitions[raw_effect_name].clear();
+			if (_aurora_feature == 3)
+			{
+				for (size_t index = 0; index < _effects.size(); ++index)
+				{
+					if (index == remove_preset_section || _effects[index].source_file != effect.source_file)
+						continue;
+					_effects[index].definition_bindings.clear();
+					if (!_effects[index].skipped)
+					{
+						const auto request = std::make_pair(index, size_t(0));
+						if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+							_reload_required_effects.push_back(request);
+					}
+				}
+			}
+		}
 		_effects[remove_preset_section].definition_bindings.clear();
 
 		// Recompile only this effect; 'update_effects' will apply the preset once loading finishes without triggering a full reload.
