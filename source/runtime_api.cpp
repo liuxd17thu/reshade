@@ -1160,6 +1160,7 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 						{
 							switch (uniform_it->type.base)
 							{
+							case reshadefx::type::t_bool: set_uniform_value(*uniform_it, parse_binding_bool(binding.second.c_str())); break;
 							case reshadefx::type::t_float: set_uniform_value(*uniform_it, std::strtof(binding.second.c_str(), nullptr)); break;
 							case reshadefx::type::t_int: set_uniform_value(*uniform_it, static_cast<int32_t>(std::strtol(binding.second.c_str(), nullptr, 10))); break;
 							default: set_uniform_value(*uniform_it, static_cast<uint32_t>(std::strtoul(binding.second.c_str(), nullptr, 10))); break;

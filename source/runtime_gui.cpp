@@ -2195,7 +2195,7 @@ void reshade::runtime::draw_gui_home()
 		{
 			const auto cursor_pos = ImGui::GetCursorPos() - ImVec2(0, button_height2 - button_height);
 			ImGui::SetCursorPos(cursor_pos);
-			ImGui::BeginDisabled(_reload_remaining_effects != std::numeric_limits<size_t>::max() || _is_in_preset_transition);
+			ImGui::BeginDisabled(is_loading() || _is_in_preset_transition);
 			if (ImGui::ArrowButtonEx("<##prev_flair", ImGuiDir_Left, ImVec2(button_height, button_height), ImGuiButtonFlags_NoNavFocus)
 				&& _flairs.size() > 1)
 			{
@@ -4802,7 +4802,7 @@ void reshade::runtime::draw_variable_editor()
 				if (const auto bind_it = _ui_bind_support ? effect.definition_bindings.find(variable.name) : effect.definition_bindings.end();
 					bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
 				{
-					value.as_uint[0] = bind_it->second.second == "0" ? 0 : 1;
+					value.as_uint[0] = parse_binding_bool(bind_it->second.second.c_str()) ? 1u : 0u;
 					set_uniform_value(variable, reinterpret_cast<bool *>(value.as_uint));
 				}
 				for (size_t i = 0; is_default_value && i < variable.type.components(); i++)
@@ -4846,7 +4846,7 @@ void reshade::runtime::draw_variable_editor()
 					if (const auto bind_it = _ui_bind_support ? effect.definition_bindings.find(variable.name) : effect.definition_bindings.end();
 						bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
 					{
-						new_value.as_uint[0] = bind_it->second.second == "0" ? 0 : 1;
+						new_value.as_uint[0] = parse_binding_bool(bind_it->second.second.c_str()) ? 1u : 0u;
 						set_uniform_value(variable, reinterpret_cast<bool *>(new_value.as_uint));
 					}
 					for (size_t i = 0; !modified && i < variable.type.components(); i++)

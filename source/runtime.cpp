@@ -1307,6 +1307,13 @@ std::string reshade::runtime::default_binding_value(const uniform &variable)
 		return {};
 	}
 }
+bool reshade::runtime::parse_binding_bool(const char *value)
+{
+	if (value == nullptr)
+		return false;
+	return std::strtol(value, nullptr, 10) != 0 ||
+		std::strcmp(value, "true") == 0 || std::strcmp(value, "True") == 0 || std::strcmp(value, "TRUE") == 0;
+}
 
 void reshade::runtime::save_uniform_edit(uniform &variable, bool queue_reload)
 {
@@ -1399,6 +1406,7 @@ void reshade::runtime::save_uniform_edit(uniform &variable, bool queue_reload)
 				{
 					switch (bound.type.base)
 					{
+					case reshadefx::type::t_bool: set_uniform_value(bound, parse_binding_bool(text.c_str())); break;
 					case reshadefx::type::t_float: set_uniform_value(bound, std::strtof(text.c_str(), nullptr)); break;
 					case reshadefx::type::t_int: set_uniform_value(bound, static_cast<int32_t>(std::strtol(text.c_str(), nullptr, 10))); break;
 					default: set_uniform_value(bound, static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 10))); break;
@@ -1543,6 +1551,8 @@ void reshade::runtime::load_current_preset()
 					bindings.try_emplace(binding.first, binding.second);
 		}
 		preset.get(effect_name, "PreprocessorDefinitions", preset_preprocessor_definitions[effect_name]);
+		if (std::find(_reload_required_effects.cbegin(), _reload_required_effects.cend(), std::make_pair(effect_index, size_t(0))) != _reload_required_effects.cend())
+			continue; // Wait for the queued recompile before repopulating bindings from this effect's uniforms
 		// Scan and build ui_binds (effect-scoped only; never inherit global or preset-level macros)
 		for (auto &variable : effect.uniforms) {
 			std::string ui_bind_definition { variable.annotation_as_string("ui_bind") };
@@ -1775,6 +1785,12 @@ void reshade::runtime::load_current_preset()
 				set_uniform_value(variable, values.as_int, variable.type.components());
 				break;
 			case reshadefx::type::t_bool:
+				get_uniform_value(variable, values.as_uint, variable.type.components());
+				preset.get(real_name, variable.name, values.as_uint);
+				if (bound_value != nullptr)
+					values.as_uint[0] = parse_binding_bool(bound_value) ? 1u : 0u;
+				set_uniform_value(variable, values.as_uint, variable.type.components());
+				break;
 			case reshadefx::type::t_uint:
 				get_uniform_value(variable, values.as_uint, variable.type.components());
 				preset.get(real_name, variable.name, values.as_uint);
