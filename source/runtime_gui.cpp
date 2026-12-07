@@ -4540,12 +4540,6 @@ void reshade::runtime::draw_variable_editor()
 							if (related_index == effect_index || _effects[related_index].source_file != effect.source_file)
 								continue;
 							_effects[related_index].definition_bindings.clear();
-							if (!_effects[related_index].skipped)
-							{
-								const auto request = std::make_pair(related_index, size_t(0));
-								if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
-									_reload_required_effects.push_back(request);
-							}
 						}
 					}
 
@@ -4575,7 +4569,7 @@ void reshade::runtime::draw_variable_editor()
 						}
 					}
 				}
-				reload_effect(effect_index);
+				reload_effect(effect_index, _aurora_feature == 3 && effect.dup_id.empty());
 			}
 		}
 #endif
@@ -5160,23 +5154,33 @@ void reshade::runtime::draw_variable_editor()
 			mark_preset_modified();
 			save_current_preset();
 
+			const bool reload_siblings = (_aurora_feature == 3);
 			if (is_loading())
 			{
-				const auto request = std::make_pair(effect_index, size_t(0));
-				if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
-					_reload_required_effects.push_back(request);
+				const auto queue_reload = [this](size_t idx) {
+					const auto request = std::make_pair(idx, size_t(0));
+					if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+						_reload_required_effects.push_back(request);
+				};
+				queue_reload(effect_index);
+				if (reload_siblings)
+				{
+					for (size_t index = 0; index < _effects.size(); ++index)
+						if (index != effect_index && !_effects[index].skipped && _effects[index].source_file == effect.source_file)
+							queue_reload(index);
+				}
 			}
 			else
 			{
 				const bool reload_successful_before = _last_reload_successful;
 
-				// Reload current effect file
-				if (!reload_effect(effect_index) && modified_definition != std::vector<std::pair<std::string, std::string>>::iterator())
+				// Reload current effect file (and any non-skipped GShade 3 clones sharing its preprocessor definitions)
+				if (!reload_effect(effect_index, reload_siblings) && modified_definition != std::vector<std::pair<std::string, std::string>>::iterator())
 				{
 					// The preprocessor definition that was just modified caused the effect to not compile, so reset to default and try again
 					effect_definitions.erase(modified_definition);
 
-					if (reload_effect(effect_index))
+					if (reload_effect(effect_index, reload_siblings))
 					{
 						_last_reload_successful = reload_successful_before;
 						ImGui::OpenPopup("##pperror"); // Notify the user about this
@@ -5878,7 +5882,7 @@ void reshade::runtime::draw_technique_editor()
 					if (index == remove_preset_section || _effects[index].source_file != effect.source_file)
 						continue;
 					_effects[index].definition_bindings.clear();
-					if (!_effects[index].skipped)
+					if (is_loading() && !_effects[index].skipped)
 					{
 						const auto request = std::make_pair(index, size_t(0));
 						if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
@@ -5889,9 +5893,10 @@ void reshade::runtime::draw_technique_editor()
 		}
 		_effects[remove_preset_section].definition_bindings.clear();
 
-		// Recompile only this effect; 'update_effects' will apply the preset once loading finishes without triggering a full reload.
+		// Recompile this effect (and any non-skipped disabled clones when shared macros were cleared);
+		// 'update_effects' will apply the preset once loading finishes without triggering a full reload.
 		if (!is_loading())
-			reload_effect(remove_preset_section);
+			reload_effect(remove_preset_section, _aurora_feature == 3 && !has_active_clone);
 
 		mark_preset_modified();
 	}

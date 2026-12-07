@@ -211,7 +211,8 @@ namespace reshade
 		void reorder_techniques(std::vector<size_t> &&technique_indices);
 
 		void load_effects(bool force_load_all = false);
-		bool reload_effect(size_t effect_index);
+		bool reload_effect(size_t effect_index, bool reload_siblings = false);
+		bool reload_effect_group(const std::vector<size_t> &effect_indices);
 		void reload_effects(bool force_load_all = false);
 		void destroy_effects();
 

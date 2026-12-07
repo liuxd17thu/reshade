@@ -1415,6 +1415,8 @@ void reshade::runtime::save_uniform_edit(uniform &variable, bool queue_reload)
 			continue;
 		}
 #endif
+		if (related.skipped && index != variable.effect_index)
+			continue;
 		const auto request = std::make_pair(index, size_t(0));
 		if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
 			_reload_required_effects.push_back(request);
@@ -1477,7 +1479,7 @@ void reshade::runtime::load_current_preset()
 		enable_preset_protection();
 #endif
 
-	bool aurora3_reload = false;
+	const bool from_update_effects = (_reload_remaining_effects == 0);
 	if (_aurora_feature == 3)
 	{
 		auto &check_tech_list = sorted_technique_list.empty() ? technique_list : sorted_technique_list;
@@ -1506,15 +1508,16 @@ void reshade::runtime::load_current_preset()
 			dup_effect.source_file = base_effect_it->source_file;
 			dup_effect.included_files = base_effect_it->included_files;
 			_effects.emplace_back(dup_effect);
-			aurora3_reload = true;
+			const size_t saved_remaining_effects = _reload_remaining_effects.load();
 			_reload_remaining_effects = 1;
 			load_effect(dup_effect.source_file, current_preset(), _effects.size() - 1, 0, true, true);
 			_effects.back().dup_id = dup_id;
+			_reload_remaining_effects = saved_remaining_effects;
 		}
 
 	}
 
-	const bool check_reloads = aurora3_reload || _reload_remaining_effects != 0 && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time);
+	const bool check_reloads = !from_update_effects && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time);
 	std::unordered_map<std::string, std::unordered_map<std::string, std::string>> existing_ui_bindings;
 
 	const auto has_external_macro = [&](const std::string &macro_name) -> bool {
@@ -4237,20 +4240,49 @@ void reshade::runtime::load_effects(bool force_load_all)
 					load_effect(effect_files[i], preset, offset + i, 0, force_load_all || effect_files[i].extension() == L".addonfx");
 		});
 }
-bool reshade::runtime::reload_effect(size_t effect_index)
+bool reshade::runtime::reload_effect(size_t effect_index, bool reload_siblings)
 {
+	std::vector<size_t> group = { effect_index };
+	if (reload_siblings && _aurora_feature == 3)
+	{
+		const std::filesystem::path &source_file = _effects[effect_index].source_file;
+		for (size_t index = 0; index < _effects.size(); ++index)
+		{
+			if (index != effect_index && !_effects[index].skipped && _effects[index].source_file == source_file)
+				group.push_back(index);
+		}
+	}
+
+	for (const size_t reloaded_index : group)
+	{
+		const auto request = std::make_pair(reloaded_index, size_t(0));
+		_reload_required_effects.erase(std::remove(_reload_required_effects.begin(), _reload_required_effects.end(), request), _reload_required_effects.end());
+	}
+
+	return reload_effect_group(group);
+}
+bool reshade::runtime::reload_effect_group(const std::vector<size_t> &effect_indices)
+{
+	assert(!effect_indices.empty());
 	assert(!is_loading() || _reload_remaining_effects == 0);
 
 #if RESHADE_GUI
 	_show_splash = false; // Hide splash bar when reloading a single effect file
-	_uniform_binding_updated = std::numeric_limits<size_t>::max();
+	if (std::find(effect_indices.begin(), effect_indices.end(), _uniform_binding_updated) != effect_indices.end())
+		_uniform_binding_updated = std::numeric_limits<size_t>::max();
 #endif
 
 	// Make sure no effect resources are currently in use
 	_graphics_queue->wait_idle();
 
-	const std::filesystem::path source_file = _effects[effect_index].source_file;
-	destroy_effect(effect_index);
+	// Destroy every instance in the group before recompiling so shared textures can be released and recreated cleanly
+	std::vector<std::filesystem::path> source_files;
+	source_files.reserve(effect_indices.size());
+	for (const size_t effect_index : effect_indices)
+	{
+		source_files.push_back(_effects[effect_index].source_file);
+		destroy_effect(effect_index);
+	}
 
 #if RESHADE_ADDON
 	// Call event after destroying the effect, so add-ons get a chance to release any handles they hold to variables and techniques
@@ -4258,9 +4290,18 @@ bool reshade::runtime::reload_effect(size_t effect_index)
 #endif
 
 	// Make sure 'is_loading' is true while loading the effect
-	_reload_remaining_effects = 1;
+	_reload_remaining_effects = effect_indices.size();
 
-	return load_effect(source_file, current_preset(), effect_index, 0, true, true);
+	bool primary_result = false;
+	const ini_file &preset = current_preset();
+	for (size_t i = 0; i < effect_indices.size(); ++i)
+	{
+		const bool compiled = load_effect(source_files[i], preset, effect_indices[i], 0, true, true);
+		if (i == 0)
+			primary_result = compiled;
+	}
+
+	return primary_result;
 }
 void reshade::runtime::reload_effects(bool force_load_all)
 {
@@ -4506,15 +4547,22 @@ void reshade::runtime::update_effects()
 	{
 		_reload_remaining_effects = 0;
 
+		std::vector<std::pair<size_t, size_t>> pending_reloads = std::move(_reload_required_effects);
+		_reload_required_effects.clear();
+
 		// Sort list so that all default permutations are reloaded first (since that resets the entire effect), before other permutations
-		std::sort(_reload_required_effects.begin(), _reload_required_effects.end(),
+		std::sort(pending_reloads.begin(), pending_reloads.end(),
 			[](const std::pair<size_t, size_t> &lhs, const std::pair<size_t, size_t> &rhs) {
 				return lhs.second < rhs.second || (lhs.second == rhs.second && lhs.first < rhs.first);
 			});
 
-		for (size_t i = 0; i < _reload_required_effects.size(); ++i)
+		std::vector<bool> processed(pending_reloads.size(), false);
+		for (size_t i = 0; i < pending_reloads.size(); ++i)
 		{
-			const auto [effect_index, permutation_index] = _reload_required_effects[i];
+			if (processed[i])
+				continue;
+
+			const auto [effect_index, permutation_index] = pending_reloads[i];
 
 			if (effect_index >= _effects.size())
 			{
@@ -4525,11 +4573,34 @@ void reshade::runtime::update_effects()
 
 			if (permutation_index == 0)
 			{
-				if (!reload_effect(effect_index))
-					continue;
+				std::vector<size_t> group = { effect_index };
+				processed[i] = true;
+				for (size_t j = i + 1; j < pending_reloads.size(); ++j)
+				{
+					if (!processed[j] && pending_reloads[j].second == 0 &&
+						pending_reloads[j].first < _effects.size() &&
+						_effects[pending_reloads[j].first].source_file == _effects[effect_index].source_file)
+					{
+						if (std::find(group.begin(), group.end(), pending_reloads[j].first) == group.end())
+							group.push_back(pending_reloads[j].first);
+						processed[j] = true;
+					}
+				}
+
+				reload_effect_group(group);
+
+				for (const size_t reloaded_index : group)
+				{
+					if (!_effects[reloaded_index].compiled)
+						continue;
+					const auto request = std::make_pair(reloaded_index, size_t(0));
+					if (std::find(_reload_create_queue.cbegin(), _reload_create_queue.cend(), request) == _reload_create_queue.cend())
+						_reload_create_queue.push_back(request);
+				}
 			}
 			else
 			{
+				processed[i] = true;
 				// This resize should only happen on the first non-default permutation, before launching threads that can access it
 				if (_effects[effect_index].permutations.size() < _effect_permutations.size())
 					_effects[effect_index].permutations.resize(_effect_permutations.size());
@@ -4539,15 +4610,13 @@ void reshade::runtime::update_effects()
 				_worker_threads.emplace_back([this, effect_index, permutation_index]() {
 						load_effect(_effects[effect_index].source_file, current_preset(), effect_index, permutation_index, true);
 					});
+
+				// Force immediate effect initialization of this permutation after reloading
+				// This can cause attempts to create an effect that failed to compile, so need to handle that case in 'create_effect' below
+				if (std::find(_reload_create_queue.cbegin(), _reload_create_queue.cend(), pending_reloads[i]) == _reload_create_queue.cend())
+					_reload_create_queue.push_back(pending_reloads[i]);
 			}
-
-			// Force immediate effect initialization of this permutation after reloading
-			// This can cause attempts to create an effect that failed to compile, so need to handle that case in 'create_effect' below
-			if (std::find(_reload_create_queue.cbegin(), _reload_create_queue.cend(), _reload_required_effects[i]) == _reload_create_queue.cend())
-				_reload_create_queue.push_back(_reload_required_effects[i]);
 		}
-
-		_reload_required_effects.clear();
 	}
 
 	if (_reload_remaining_effects == 0)
@@ -4586,7 +4655,8 @@ void reshade::runtime::update_effects()
 #endif
 
 		_last_reload_time = std::chrono::high_resolution_clock::now();
-		_reload_remaining_effects = std::numeric_limits<size_t>::max();
+		if (_reload_remaining_effects == 0)
+			_reload_remaining_effects = std::numeric_limits<size_t>::max();
 
 #if RESHADE_GUI
 		// Update all code editors after a reload
