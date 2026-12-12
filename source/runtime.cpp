@@ -1262,7 +1262,7 @@ void reshade::runtime::load_current_preset()
 		std::vector<std::string> &check_tech_list = sorted_technique_list.empty() ? technique_list : sorted_technique_list;
 		auto tech_it = std::find_if(check_tech_list.begin(), check_tech_list.end(), [](const std::string &it) {
 			auto p = it.rfind('+'), a = it.find('@');
-			return p != std::string::npos && a == std::string::npos && it.substr(p + 1).find('.') == std::string::npos;
+			return p != std::string::npos && a != std::string::npos && p > a && p + 1 < it.size() && it.substr(p + 1).find('.') == std::string::npos;
 		});
 		if (tech_it != check_tech_list.end())
 			return 3;
@@ -1283,7 +1283,7 @@ void reshade::runtime::load_current_preset()
 			// "+" may exist in file name part, e.g. "abc+d_.fx+alter" "abc+d_.fx"
 			// so check if '.'(from ".fx") exists in the potential "dup id"
 			auto p = tech.rfind('+'), a = tech.find('@');
-			if (p == std::string::npos || a == std::string::npos || tech.substr(p + 1).find('.') != std::string::npos)
+			if (p == std::string::npos || a == std::string::npos || p <= a || p + 1 >= tech.size() || tech.substr(p + 1).find('.') != std::string::npos)
 				continue;
 			const std::string dup_id = tech.substr(p + 1);
 			const std::string effect_file = tech.substr(a + 1, p - a - 1);
