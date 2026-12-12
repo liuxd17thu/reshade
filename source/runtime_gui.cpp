@@ -1864,8 +1864,8 @@ void reshade::runtime::draw_gui_home()
 
 		ImGui::SameLine();
 
-		// Cannot save in performance mode, since there are no variables to retrieve values from then
-		ImGui::BeginDisabled(_performance_mode || _is_in_preset_transition);
+		// Cannot save while loading or in performance mode, since workers may read the preset or variables are unavailable
+		ImGui::BeginDisabled(is_loading() || _performance_mode || _is_in_preset_transition);
 
 		const bool was_auto_save_preset = _auto_save_preset;
 
@@ -1977,7 +1977,15 @@ void reshade::runtime::draw_gui_home()
 		}
 
 		ImGui::SetNextWindowPos(browse_button_pos + ImVec2(-_imgui_context->Style.WindowPadding.x, ImGui::GetFrameHeightWithSpacing()));
-		if (imgui::file_dialog("##browse", _file_selection_path, std::max(browse_button_width, 24.0f * ImGui::GetFontSize()), { L".ini", L".txt" }, { _config_path, g_reshade_base_path / L"ReShade.ini" }))
+		if (is_loading())
+		{
+			if (ImGui::BeginPopup("##browse"))
+			{
+				ImGui::CloseCurrentPopup();
+				ImGui::EndPopup();
+			}
+		}
+		else if (imgui::file_dialog("##browse", _file_selection_path, std::max(browse_button_width, 24.0f * ImGui::GetFontSize()), { L".ini", L".txt" }, { _config_path, g_reshade_base_path / L"ReShade.ini" }))
 		{
 			std::error_code ec;
 			resolve_path(_file_selection_path, ec);
@@ -1998,6 +2006,7 @@ void reshade::runtime::draw_gui_home()
 
 		if (ImGui::BeginPopup("##create"))
 		{
+			ImGui::BeginDisabled(is_loading());
 			ImGui::Checkbox(_("Inherit current preset"), &_inherit_current_preset);
 
 			if (!_inherit_current_preset)
@@ -2007,7 +2016,7 @@ void reshade::runtime::draw_gui_home()
 				ImGui::SetKeyboardFocusHere();
 
 			char preset_name[260] = "";
-			if (ImGui::InputText(_("Preset name"), preset_name, sizeof(preset_name), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter, &is_invalid_filename_element) && preset_name[0] != '\0')
+			if (ImGui::InputText(_("Preset name"), preset_name, sizeof(preset_name), ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackCharFilter, &is_invalid_filename_element) && preset_name[0] != '\0' && !is_loading())
 			{
 				std::filesystem::path new_preset_path = _current_preset_path.parent_path() / std::filesystem::u8path(preset_name);
 				if (new_preset_path.extension() != L".ini" && new_preset_path.extension() != L".txt")
@@ -2055,6 +2064,7 @@ void reshade::runtime::draw_gui_home()
 				}
 			}
 
+			ImGui::EndDisabled();
 			ImGui::EndPopup();
 		}
 
@@ -2094,7 +2104,7 @@ void reshade::runtime::draw_gui_home()
 		{
 			const auto cursor_pos = ImGui::GetCursorPos() - ImVec2(0, button_height2 - button_height);
 			ImGui::SetCursorPos(cursor_pos);
-			ImGui::BeginDisabled(_reload_remaining_effects != std::numeric_limits<size_t>::max() || _is_in_preset_transition);
+			ImGui::BeginDisabled(is_loading() || _is_in_preset_transition);
 			if (ImGui::ArrowButtonEx("<##prev_flair", ImGuiDir_Left, ImVec2(button_height, button_height), ImGuiButtonFlags_NoNavFocus)
 				&& _flairs.size() > 1)
 			{
