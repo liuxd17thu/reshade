@@ -5401,9 +5401,10 @@ void reshade::runtime::save_screenshot(const char *postfix_in)
 	const unsigned int screenshot_format =
 		(_back_buffer_format == api::format::r16g16b16a16_float || _back_buffer_color_space == api::color_space::hdr10_pq) ? (_screenshot_format == 3 ? 5 : 4) : _screenshot_format;
 
+	const std::filesystem::path preset_path = _current_preset_path;
 	std::string screenshot_name = expand_macro_string(_screenshot_name, {
 		{ "AppName", g_target_executable_path.stem().u8string() },
-		{ "PresetName", _current_preset_path.stem().u8string() },
+		{ "PresetName", preset_path.stem().u8string() },
 		{ "BeforeAfter", postfix },
 		{ "Count", std::to_string(screenshot_count) }
 	}, _current_time);
@@ -5450,13 +5451,13 @@ void reshade::runtime::save_screenshot(const char *postfix_in)
 		const bool include_preset =
 			_screenshot_include_preset &&
 			postfix != "Before" && postfix != "Overlay" &&
-			ini_file::flush_cache(_current_preset_path);
+			ini_file::flush_cache(preset_path);
 
 		// Play screenshot sound
 		if (!_screenshot_sound_path.empty())
 			utils::play_sound_async(g_reshade_base_path / _screenshot_sound_path);
 
-		_worker_threads.emplace_back([this, screenshot_count, screenshot_format, screenshot_path, postfix, pixels = std::move(pixels), include_preset]() mutable {
+		_worker_threads.emplace_back([this, screenshot_count, screenshot_format, screenshot_path, postfix, preset_path, pixels = std::move(pixels), include_preset]() mutable {
 			// Remove alpha channel
 			int comp = 4;
 			if (screenshot_format >= 4)
@@ -5640,7 +5641,7 @@ void reshade::runtime::save_screenshot(const char *postfix_in)
 
 			if (save_success)
 			{
-				execute_screenshot_post_save_command(screenshot_path, screenshot_count, postfix);
+				execute_screenshot_post_save_command(screenshot_path, screenshot_count, postfix, preset_path);
 
 				if (include_preset)
 				{
@@ -5648,7 +5649,7 @@ void reshade::runtime::save_screenshot(const char *postfix_in)
 					screenshot_preset_path.replace_extension(L".ini");
 
 					// Preset was flushed to disk, so can just copy it over to the new location
-					if (!std::filesystem::copy_file(_current_preset_path, screenshot_preset_path, std::filesystem::copy_options::overwrite_existing, ec))
+					if (!std::filesystem::copy_file(preset_path, screenshot_preset_path, std::filesystem::copy_options::overwrite_existing, ec))
 						log::message(log::level::error, "Failed to copy preset file for screenshot to '%s' with error code %d!", screenshot_preset_path.u8string().c_str(), ec.value());
 				}
 
@@ -5670,7 +5671,7 @@ void reshade::runtime::save_screenshot(const char *postfix_in)
 		});
 	}
 }
-bool reshade::runtime::execute_screenshot_post_save_command(const std::filesystem::path &screenshot_path, unsigned int screenshot_count, std::string_view postfix)
+bool reshade::runtime::execute_screenshot_post_save_command(const std::filesystem::path &screenshot_path, unsigned int screenshot_count, std::string_view postfix, const std::filesystem::path &preset_path)
 {
 	if (!_screenshot_post_save_command_enable || _screenshot_post_save_command.empty())
 		return false;
@@ -5696,7 +5697,7 @@ bool reshade::runtime::execute_screenshot_post_save_command(const std::filesyste
 		command_line += ' ';
 		command_line += expand_macro_string(_screenshot_post_save_command_arguments, {
 			{ "AppName", g_target_executable_path.stem().u8string() },
-			{ "PresetName", _current_preset_path.stem().u8string() },
+			{ "PresetName", preset_path.stem().u8string() },
 			{ "BeforeAfter", std::string(postfix) },
 			{ "TargetPath", screenshot_path.u8string() },
 			{ "TargetDir", screenshot_path.parent_path().u8string() },
