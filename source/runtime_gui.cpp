@@ -4330,24 +4330,65 @@ void reshade::runtime::draw_variable_editor()
 #ifdef AURORA_PRO
 		if (!_auto_save_preset)
 		{
-			if (imgui::confirm_button(reset_to_preset_button_label.c_str(), reset_button_width, _("Do you really want to revert all values in '%s' to original preset?"), effect_name.c_str()))
+			if (imgui::confirm_button(reset_to_preset_button_label.c_str(), reset_button_width, _("Do you really want to revert all values in '%s' to original preset?"), effect_name.c_str()) && !is_loading())
 			{
 				preset_section_modified = false;
 
 				auto &preset = ini_file::load_cache(_current_preset_path);
 				auto origin_preset = ini_file(_current_preset_path);
 				std::unordered_map<std::string, std::vector<std::string>> section;
-				origin_preset.get(effect_name, section);
+				const bool has_origin_section = origin_preset.get(effect_name, section);
 
 				preset.remove_section(effect_name);
-				effect.definition_bindings.clear();
-				preset.set(effect_name, section);
-				if (const auto preset_it = _preset_preprocessor_definitions.find(effect_name);
-					preset_it != _preset_preprocessor_definitions.end())
+				if (has_origin_section)
+					preset.set(effect_name, section);
+				if (_aurora_feature == 4 && scope_name != effect_name)
+					effect.flair_touched = has_origin_section;
+
+				std::vector<std::pair<std::string, std::string>> origin_pp;
+				origin_preset.get(scope_name, "PreprocessorDefinitions", origin_pp);
+				if (_ui_bind_support)
 				{
-					preset_it->second.clear();
-					origin_preset.get(effect_name, "PreprocessorDefinitions", preset_it->second);
+					for (const uniform &variable : effect.uniforms)
+					{
+						const std::string macro(variable.annotation_as_string("ui_bind"));
+						if (macro.empty())
+							continue;
+						const auto entry = std::find_if(origin_pp.begin(), origin_pp.end(),
+							[&](const auto &definition) { return definition.first == macro; });
+						const std::string value = resolve_binding_value(origin_preset, scope_name, variable, entry != origin_pp.end() ? entry->second : std::string());
+						effect.definition_bindings[variable.name] = { macro, value };
+						if (entry != origin_pp.end())
+							entry->second = value;
+						else
+							origin_pp.emplace_back(macro, value);
+					}
 				}
+				if (!origin_pp.empty())
+				{
+					_preset_preprocessor_definitions[scope_name] = std::move(origin_pp);
+					preset.set(scope_name, "PreprocessorDefinitions", _preset_preprocessor_definitions[scope_name]);
+				}
+				else
+				{
+					_preset_preprocessor_definitions.erase(scope_name);
+					preset.remove_key(scope_name, "PreprocessorDefinitions");
+				}
+
+				if (_ui_bind_support && scope_name != effect_name)
+				{
+					for (const uniform &variable_it : effect.uniforms)
+					{
+						if (variable_it.annotation_as_string("ui_bind").empty())
+							continue;
+						std::vector<std::string> origin_val;
+						if (origin_preset.get(scope_name, variable_it.name, origin_val))
+							preset.set(scope_name, variable_it.name, origin_val);
+						else
+							preset.remove_key(scope_name, variable_it.name);
+					}
+				}
+				_preset_is_modified = true;
 				reload_effect(effect_index);
 			}
 		}
