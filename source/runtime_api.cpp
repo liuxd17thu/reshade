@@ -8,6 +8,7 @@
 #include "ini_file.hpp"
 #include "addon_manager.hpp"
 #include "input.hpp"
+#include <cstdlib> // std::strtof, std::strtol, std::strtoul
 #include <algorithm> // std::all_of, std::find, std::find_if, std::for_each, std::remove_if
 
 extern bool resolve_path(std::filesystem::path &path, std::error_code &ec, const std::filesystem::path &base = g_reshade_base_path);
@@ -1014,7 +1015,7 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 			};
 
 		if (const auto effect_definitions_it = _preset_preprocessor_definitions.find(effect_name);
-			(scope_mask & EFFECT_SCOPE_FLAG) != 0 && effect_definitions_it != _preset_preprocessor_definitions.end() && !effect_definitions_it->second.empty())
+			!effect_name.empty() && (scope_mask & EFFECT_SCOPE_FLAG) != 0 && effect_definitions_it != _preset_preprocessor_definitions.end() && !effect_definitions_it->second.empty())
 		{
 			remove_definition(effect_definitions_it->second, EFFECT_SCOPE_FLAG);
 		}
@@ -1055,10 +1056,9 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 			update_definition(effect_definitions_it->second, EFFECT_SCOPE_FLAG);
 		}
 		else
-		if (const auto preset_definitions_it = _preset_preprocessor_definitions.find({});
-			scope_mask == PRESET_SCOPE_FLAG && preset_definitions_it != _preset_preprocessor_definitions.end())
+		if (scope_mask == PRESET_SCOPE_FLAG)
 		{
-			update_definition(preset_definitions_it->second, PRESET_SCOPE_FLAG);
+			update_definition(_preset_preprocessor_definitions[{}], PRESET_SCOPE_FLAG);
 		}
 		else
 		if (scope_mask == GLOBAL_SCOPE_FLAG)
@@ -1076,7 +1076,7 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 			else
 				_preset_preprocessor_definitions[effect_name].emplace_back(name, value);
 
-			scope_mask_updated = PRESET_SCOPE_FLAG;
+			scope_mask_updated = effect_name.empty() ? PRESET_SCOPE_FLAG : EFFECT_SCOPE_FLAG;
 		}
 	}
 
@@ -1107,7 +1107,64 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 			ini_file::load_cache(_config_path).set("GENERAL", "PreprocessorDefinitions", _global_preprocessor_definitions);
 		}
 
-		reload_effect_next_frame((scope_mask_updated & (GLOBAL_SCOPE_FLAG | PRESET_SCOPE_FLAG)) != 0 ? nullptr : effect_name.c_str());
+		if (!_auto_save_preset && (scope_mask_updated & (EFFECT_SCOPE_FLAG | PRESET_SCOPE_FLAG)) != 0)
+			_preset_is_modified = true;
+		const bool all_effects = (scope_mask_updated & (GLOBAL_SCOPE_FLAG | PRESET_SCOPE_FLAG)) != 0;
+		// ui_bind only responds to effect-scoped definitions; global/preset changes must not mutate effect bindings or preset sections.
+		if ((scope_mask_updated & EFFECT_SCOPE_FLAG) != 0 && !effect_name.empty())
+		{
+			ini_file &preset = ini_file::load_cache(_current_preset_path);
+			// Match the exact instance, including the GShade 3 clone suffix.
+			for (size_t index = 0; index < _effects.size(); ++index)
+			{
+				if (effect_scope(_effects[index]) != effect_name)
+					continue;
+				const auto request = std::make_pair(index, size_t(0));
+				if (!all_effects && std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+					_reload_required_effects.push_back(request);
+
+				if (!_ui_bind_support)
+					continue;
+
+				for (auto &[variable_name, binding] : _effects[index].definition_bindings)
+				{
+					if (binding.first != name)
+						continue;
+
+					const auto uniform_it = std::find_if(_effects[index].uniforms.begin(), _effects[index].uniforms.end(),
+						[&variable_name](const uniform &var) { return var.name == variable_name; });
+
+					std::vector<std::pair<std::string, std::string>> *scope = nullptr;
+					std::vector<std::pair<std::string, std::string>>::iterator definition;
+					if (get_preprocessor_definition(effect_name, name, EFFECT_SCOPE_FLAG, scope, definition) && !definition->second.empty())
+					{
+						binding.second = definition->second;
+						if (uniform_it != _effects[index].uniforms.end())
+						{
+							switch (uniform_it->type.base)
+							{
+							case reshadefx::type::t_bool: set_uniform_value(*uniform_it, parse_binding_bool(binding.second.c_str())); break;
+							case reshadefx::type::t_float: set_uniform_value(*uniform_it, std::strtof(binding.second.c_str(), nullptr)); break;
+							case reshadefx::type::t_int: set_uniform_value(*uniform_it, static_cast<int32_t>(std::strtol(binding.second.c_str(), nullptr, 10))); break;
+							default: set_uniform_value(*uniform_it, static_cast<uint32_t>(std::strtoul(binding.second.c_str(), nullptr, 10))); break;
+							}
+							write_uniform_to_preset(preset, _effects[index], *uniform_it);
+						}
+					}
+					else
+					{
+						binding.second = uniform_it != _effects[index].uniforms.end() ? default_binding_value(*uniform_it) : std::string();
+						if (uniform_it != _effects[index].uniforms.end())
+						{
+							reset_uniform_value(*uniform_it);
+							preset.remove_key(effect_name, variable_name);
+						}
+					}
+				}
+			}
+		}
+		if (all_effects)
+			reload_effect_next_frame(nullptr);
 	}
 }
 bool reshade::runtime::get_preprocessor_definition(const char *name, char *value, size_t *size) const

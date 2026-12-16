@@ -1242,6 +1242,28 @@ std::string reshade::runtime::default_binding_value(const uniform &variable)
 		return {};
 	}
 }
+std::string reshade::runtime::resolve_binding_value(const ini_file &preset, const std::string &section, const uniform &variable, const std::string &macro_value)
+{
+	std::string value;
+	if (!preset.get(section, variable.name, value) || value.empty())
+		value = macro_value;
+	if (value.empty())
+		return default_binding_value(variable);
+
+	switch (variable.type.base)
+	{
+	case reshadefx::type::t_bool:
+		return parse_binding_bool(value.c_str()) ? "1" : "0";
+	case reshadefx::type::t_int:
+		return std::to_string(std::strtol(value.c_str(), nullptr, 10));
+	case reshadefx::type::t_uint:
+		return std::to_string(std::strtoul(value.c_str(), nullptr, 10));
+	case reshadefx::type::t_float:
+		return std::to_string(std::strtof(value.c_str(), nullptr));
+	default:
+		return {};
+	}
+}
 bool reshade::runtime::parse_binding_bool(const char *value)
 {
 	if (value == nullptr)
@@ -1438,62 +1460,98 @@ void reshade::runtime::load_current_preset()
 	}
 
 	const bool check_reloads = aurora3_reload || (_reload_remaining_effects != 0 && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time));
-	std::unordered_map<std::string, std::unordered_map<std::string, std::string>> existing_ui_bindings;
 
-	for (size_t effect_index = 0; effect_index < _effects.size(); ++effect_index) {
+	const auto has_external_macro = [&](const std::string &macro_name) -> bool {
+		if (const auto preset_it = preset_preprocessor_definitions.find({});
+			preset_it != preset_preprocessor_definitions.end())
+		{
+			if (std::any_of(preset_it->second.cbegin(), preset_it->second.cend(),
+					[&macro_name](const auto &entry) { return entry.first == macro_name; }))
+				return true;
+		}
+		return std::any_of(_global_preprocessor_definitions.cbegin(), _global_preprocessor_definitions.cend(),
+			[&macro_name](const auto &entry) { return entry.first == macro_name; });
+	};
+
+	const bool sync_bindings = _ui_bind_support && _reload_remaining_effects == 0;
+	const auto sync_effect_bindings = [this](const effect &effect, const std::string &scope) {
+		auto &current = _preset_preprocessor_definitions[scope];
+		for (const auto &[variable_name, binding] : effect.definition_bindings)
+		{
+			const auto match = std::find_if(current.begin(), current.end(),
+				[&](const auto &entry) { return entry.first == binding.first; });
+			if (match != current.end())
+				match->second = binding.second;
+			else
+				current.push_back(binding);
+		}
+	};
+
+	for (size_t effect_index = 0; effect_index < _effects.size(); ++effect_index)
+	{
 		effect &effect = _effects[effect_index];
 		const std::string effect_name = effect_scope(effect);
-		if (check_reloads && _ui_bind_support && !effect.definition_bindings.empty())
-		{
-			auto &bindings = existing_ui_bindings[effect_name];
-			for (const auto &[variable_name, binding] : effect.definition_bindings)
-				if (!binding.second.empty())
-					bindings.try_emplace(binding.first, binding.second);
-		}
-		preset.get(effect_name, "PreprocessorDefinitions", preset_preprocessor_definitions[effect_name]);
+		auto [section, inserted] = preset_preprocessor_definitions.try_emplace(effect_name);
+		if (inserted)
+			preset.get(effect_name, "PreprocessorDefinitions", section->second);
+		if (!_ui_bind_support || effect.skipped || !effect.compiled || _performance_mode || (!check_reloads && _reload_remaining_effects != 0))
+			continue;
+
+		auto &definitions = section->second;
+		bool recompile = false;
+		const size_t previous_count = effect.definitions.size();
 		// Scan and build ui_binds
 		for (auto &variable : effect.uniforms) {
 			std::string ui_bind_definition { variable.annotation_as_string("ui_bind") };
 			if (ui_bind_definition.empty())
 				continue;
-			std::string data_str = "";
-			if (const auto &match = std::find_if(preset_preprocessor_definitions[""].cbegin(),
-				preset_preprocessor_definitions[""].cend(),
-				[ui_bind_definition](std::pair<std::string, std::string> it) { return it.first == ui_bind_definition; });
-				match != preset_preprocessor_definitions[""].end())
-				data_str = match->second;
-			if (const auto &match = std::find_if(preset_preprocessor_definitions[effect_name].cbegin(),
-					preset_preprocessor_definitions[effect_name].cend(),
-					[ui_bind_definition](std::pair<std::string, std::string> it) { return it.first == ui_bind_definition; });
-				match != preset_preprocessor_definitions[effect_name].end())
-				data_str = match->second;
 
+			const auto match = std::find_if(definitions.begin(), definitions.end(),
+				[&ui_bind_definition](const std::pair<std::string, std::string> &it) { return it.first == ui_bind_definition; });
+
+			const std::string data_str = resolve_binding_value(preset, effect_name, variable,
+				match != definitions.end() ? match->second : std::string());
+
+			// Missing preset values fall back to the initializer. Only unsupported types yield an empty value.
 			if (data_str.empty())
+				continue;
+
+			auto &binding = effect.definition_bindings[variable.name];
+			if (binding.first == ui_bind_definition && !binding.second.empty())
+				recompile |= binding.second != data_str;
+			else
 			{
-				switch (variable.type.base)
-				{
-					case reshadefx::type::t_bool:
-					{
-						data_str = variable.initializer_value.as_uint[0] ? "1" : "0";
-						break;
-					}
-					case reshadefx::type::t_int:
-					case reshadefx::type::t_uint:
-					{
-						data_str = std::to_string(variable.initializer_value.as_int[0]);
-						break;
-					}
-					case reshadefx::type::t_float:
-					{
-						data_str = std::to_string(variable.initializer_value.as_float[0]);
-						break;
-					}
-				}
+				// For new, retargeted or previously empty bindings, infer the compiled value from the current active definitions.
+				const auto &current = _preset_preprocessor_definitions[effect_name];
+				const auto injected = std::find_if(current.begin(), current.end(),
+					[&ui_bind_definition](const std::pair<std::string, std::string> &it) { return it.first == ui_bind_definition; });
+				recompile |= injected != current.end() ? injected->second != data_str :
+					has_external_macro(ui_bind_definition) || data_str != default_binding_value(variable);
 			}
 
-			if (!data_str.empty() && !(effect.definition_bindings.count(variable.name) && !effect.definition_bindings[variable.name].second.empty()))
-				effect.definition_bindings[variable.name] = std::pair(ui_bind_definition, data_str);
+			binding = std::pair(ui_bind_definition, data_str);
+			if (match != definitions.end())
+				match->second = data_str;
+			else
+				definitions.push_back(binding);
+
+			const auto displayed = std::find_if(effect.definitions.begin(), effect.definitions.end(),
+				[&ui_bind_definition](const std::pair<std::string, std::string> &it) { return it.first == ui_bind_definition; });
+			if (displayed != effect.definitions.end())
+				displayed->second = data_str;
+			else
+				effect.definitions.push_back(binding);
 		}
+
+		if (effect.definitions.size() != previous_count)
+			std::sort(effect.definitions.begin(), effect.definitions.end());
+
+		const auto request = std::make_pair(effect_index, size_t(0));
+		if (recompile && std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+			_reload_required_effects.push_back(request);
+
+		if (sync_bindings && !effect.definition_bindings.empty())
+			sync_effect_bindings(effect, effect_name);
 	}
 
 	// Recompile effects if preprocessor definitions have changed or running in performance mode (in which case all preset values are compile-time constants)
@@ -1511,16 +1569,6 @@ void reshade::runtime::load_current_preset()
 			auto scopes_equal = [&](const std::string &scope) {
 				auto current_defs = collect_definitions(_preset_preprocessor_definitions, scope);
 				auto next_defs = collect_definitions(preset_preprocessor_definitions, scope);
-				if (_ui_bind_support && !scope.empty())
-				{
-					// 'save_current_preset' persists active ui_bind values into the preset section without mutating '_preset_preprocessor_definitions'.
-					// Only fill 'current_defs' for keys present in 'next_defs', and never backfill missing keys in 'next_defs',
-					// so deleting an effect-scoped ui_bind macro still triggers a reload to recover its shader default.
-					if (const auto it = existing_ui_bindings.find(scope); it != existing_ui_bindings.end())
-						for (const auto &[name, value] : it->second)
-							if (next_defs.find(name) != next_defs.end())
-								current_defs.try_emplace(name, value);
-				}
 				return current_defs == next_defs;
 			};
 
@@ -1667,30 +1715,44 @@ void reshade::runtime::load_current_preset()
 
 			reshadefx::constant values, values_old;
 
-			// Load uniforms with 'ui_bind' annotated from the section of base flair
-			// However these uniforms will still be saved to all flairs when changing. - To avoid potential compatibility issues(?
-			std::string real_name = variable.annotation_as_string("ui_bind").empty() ? effect_name : scope_name;
+			// Only active bindings share the base section across flairs.
+			const bool shared = _aurora_feature == 4 && _ui_bind_support && !variable.annotation_as_string("ui_bind").empty();
+			std::string real_name = shared ? scope_name : effect_name;
 			if (_aurora_feature == 4 && !preset.has(real_name, variable.name))
 				real_name = scope_name;
+			const auto binding = effect.definition_bindings.find(variable.name);
+			const char *bound_value = _ui_bind_support && binding != effect.definition_bindings.end() && !binding->second.second.empty() ? binding->second.second.c_str() : nullptr;
 
 			switch (variable.type.base)
 			{
 			case reshadefx::type::t_int:
 				get_uniform_value(variable, values.as_int, variable.type.components());
 				preset.get(real_name, variable.name, values.as_int);
+				if (bound_value != nullptr)
+					values.as_int[0] = static_cast<int32_t>(std::strtol(bound_value, nullptr, 10));
 				set_uniform_value(variable, values.as_int, variable.type.components());
 				break;
 			case reshadefx::type::t_bool:
+				get_uniform_value(variable, values.as_uint, variable.type.components());
+				preset.get(real_name, variable.name, values.as_uint);
+				if (bound_value != nullptr)
+					values.as_uint[0] = parse_binding_bool(bound_value) ? 1u : 0u;
+				set_uniform_value(variable, values.as_uint, variable.type.components());
+				break;
 			case reshadefx::type::t_uint:
 				get_uniform_value(variable, values.as_uint, variable.type.components());
 				preset.get(real_name, variable.name, values.as_uint);
+				if (bound_value != nullptr)
+					values.as_uint[0] = static_cast<uint32_t>(std::strtoul(bound_value, nullptr, 10));
 				set_uniform_value(variable, values.as_uint, variable.type.components());
 				break;
 			case reshadefx::type::t_float:
 				get_uniform_value(variable, values.as_float, variable.type.components());
 				values_old = values;
 				preset.get(real_name, variable.name, values.as_float);
-				if (_is_in_preset_transition)
+				if (bound_value != nullptr)
+					values.as_float[0] = std::strtof(bound_value, nullptr);
+				if (_is_in_preset_transition && bound_value == nullptr)
 				{
 					// Perform smooth transition on floating point values
 					for (unsigned int i = 0; i < variable.type.components(); i++)
@@ -2151,6 +2213,15 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 	if (const auto preset_it = _preset_preprocessor_definitions.find({});
 		preset_it != _preset_preprocessor_definitions.end())
 		preprocessor_definitions.insert(preprocessor_definitions.begin(), preset_it->second.cbegin(), preset_it->second.cend());
+
+	const auto is_ui_bind_def = [this, &effect](const std::pair<std::string, std::string> &definition) {
+		return _ui_bind_support && std::any_of(effect.definition_bindings.cbegin(), effect.definition_bindings.cend(),
+			[&definition](const auto &binding) { return binding.second.first == definition.first; });
+	};
+	if (_ui_bind_support && !effect.definition_bindings.empty())
+		preprocessor_definitions.erase(std::remove_if(preprocessor_definitions.begin(), preprocessor_definitions.end(),
+			is_ui_bind_def), preprocessor_definitions.end());
+
 	if (const auto preset_it = _preset_preprocessor_definitions.find(effect_name);
 		preset_it != _preset_preprocessor_definitions.end())
 		preprocessor_definitions.insert(preprocessor_definitions.begin(), preset_it->second.cbegin(), preset_it->second.cend());
@@ -2351,14 +2422,8 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 			// Keep track of used preprocessor definitions (so they can be displayed in the overlay)
 			for (const std::pair<std::string, std::string> &definition : pp.used_macro_definitions())
 			{
-				// Also skip the preprocessors definitions which are bound to uniforms with "ui_bind"
-				if (_ui_bind_support)
-				{
-					auto it = std::find_if(effect.definition_bindings.begin(), effect.definition_bindings.end(),
-						[&definition](const auto &b) { return b.second.first == definition.first; });
-					if (it != effect.definition_bindings.end())
-						continue;
-				}
+				if (is_ui_bind_def(definition))
+					continue;
 
 				if (definition.first.size() < 8 ||
 					definition.first[0] == '_' ||
@@ -2371,19 +2436,6 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 
 				// Write used preprocessor definitions to the cached source
 				source = "// " + definition.first + '=' + definition.second + '\n' + source;
-			}
-
-			if (_ui_bind_support)
-			{
-				// Add bound macros to the list assigned to the effect below
-				for (const auto &bind_pair : effect.definition_bindings) {
-					if (auto it = std::find_if(preprocessor_definitions.begin(), preprocessor_definitions.end(),
-						[&bind_pair](const auto &definition) { return bind_pair.second.first == definition.first; }); it != preprocessor_definitions.end())
-						preprocessor_definitions.erase(it);
-
-					preprocessor_definitions.emplace_back(bind_pair.second.first, trim(bind_pair.second.second));
-					source = "// " + bind_pair.second.first + '=' + bind_pair.second.second + '\n' + source;
-				}
 			}
 
 			source_cached = save_effect_cache(source_file.stem().u8string() + '-' + std::to_string(_renderer_id) + '-' + std::to_string(source_hash), "i", source);
@@ -4371,7 +4423,9 @@ void reshade::runtime::update_effects()
 
 			if (effect_index >= _effects.size())
 			{
+				const bool preset_modified = _preset_is_modified;
 				reload_effects();
+				_preset_is_modified = preset_modified;
 				assert(_reload_required_effects.empty());
 				break;
 			}
@@ -5286,6 +5340,9 @@ void reshade::runtime::prune_uniform_bindings(effect &effect)
 				preset_modified = true;
 			}
 		}
+		const auto removed = std::remove_if(effect.definitions.begin(), effect.definitions.end(),
+			[&](const auto &definition) { return definition.first == it->second.first; });
+		effect.definitions.erase(removed, effect.definitions.end());
 		it = effect.definition_bindings.erase(it);
 	}
 

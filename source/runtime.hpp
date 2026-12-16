@@ -225,6 +225,7 @@ namespace reshade
 
 		void prune_uniform_bindings(effect &effect);
 		static std::string default_binding_value(const uniform &variable);
+		static std::string resolve_binding_value(const ini_file &preset, const std::string &section, const uniform &variable, const std::string &macro_value);
 		static bool parse_binding_bool(const char *value);
 		void reset_uniform_value(uniform &variable);
 
