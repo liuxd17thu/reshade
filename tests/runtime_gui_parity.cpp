@@ -43,11 +43,21 @@ static std::string shader(bool extra)
 {
 	return std::string(
 		"#ifndef BIND_MODE\n#define BIND_MODE 0\n#endif\n"
+		"#ifndef BIND_SWITCH\n#define BIND_SWITCH 0\n#endif\n"
+		"#if LOCAL_OPTION == 7\nuniform bool CompiledLocal = true;\n#endif\n"
 		"#ifndef EXTRA\n#define EXTRA 0\n#endif\n"
 		"uniform float Gain = 0.25;\n"
 		"uniform bool Flag = false;\n"
-		"uniform int Mode < ui_bind = \"BIND_MODE\"; > = BIND_MODE;\n") +
-		(extra ? "uniform int Extra < ui_bind = \"EXTRA\"; > = EXTRA;\n" : "") +
+		"uniform bool BoundSwitch < ui_bind = \"BIND_SWITCH\"; > = false;\n"
+		"#ifndef BIND_CHILD\n#define BIND_CHILD 0\n#endif\n"
+		"#if BIND_SWITCH\nuniform int Child < ui_bind = \"BIND_CHILD\"; > = 0;\n"
+		"#if BIND_CHILD == 2\nuniform float CompiledSwitch = 0.5;\n#endif\n#endif\n"
+		"uniform int Mode < ui_bind = \"BIND_MODE\"; > = 0;\n"
+		"#if BIND_MODE == 1\nuniform bool CompiledMode = true;\n#endif\n"
+		"#ifndef BIND_DEFAULT\n#define BIND_DEFAULT 0\n#endif\n"
+		"uniform int LocalDefault < ui_bind = \"BIND_DEFAULT\"; > = 0;\n"
+		"#if BIND_DEFAULT != 0\nuniform bool ExternalOverride = true;\n#endif\n") +
+		(extra ? "uniform int Extra < ui_bind = \"EXTRA\"; > = 0;\n" : "") +
 		"void VS(uint id : SV_VertexID, out float4 pos : SV_Position) {\n"
 		"pos = float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0.0, 1.0); }\n"
 		"float4 PS() : SV_Target { return float4(Gain, Flag ? 1.0 : 0.0, Mode * 0.1, 1.0); }\n"
@@ -100,6 +110,10 @@ int main(int argc, char **argv)
 			{ 4, true,  true },
 			{ 1, false, false },
 			{ 1, true,  false },
+			{ 3, false, true },
+			{ 4, false, true },
+			{ 3, false, false },
+			{ 4, false, false },
 		};
 		for (size_t scenario = 0; scenario != std::size(scenarios); ++scenario)
 		{
@@ -113,13 +127,15 @@ int main(int argc, char **argv)
 				std::string("Techniques=Main@Parity.fx") + (feature == 3 ? ",Main@Parity.fx+copy" : "") +
 				"\nTechniqueGroup1=Main@Parity.fx\nKeyMain@Parity.fx=119,0,0,0\n" +
 				(feature == 4 ? "Flairs=Night\nCurrentFlair=Night\n" : "") +
-				"[Parity.fx]\nGain=0.25\nFlag=0\nKeyFlag=118,0,0,0\nMode=1\nExtra=2\nPreprocessorDefinitions=BIND_MODE=1,EXTRA=2\n" +
-				(feature == 3 ? "[Parity.fx+copy]\nGain=0.6\n" : "") +
-				(feature == 4 ? "[Parity.fx|Night]\nGain=0.5\nFlag=0\n" : ""));
+				"PreprocessorDefinitions=BIND_DEFAULT=4,BIND_CHILD=5\n"
+				"[Parity.fx]\nGain=0.25\nFlag=0\nKeyFlag=118,0,0,0\nMode=1\nChild=2\n"
+				"BoundSwitch=0\nKeyBoundSwitch=116,0,0,0\nPreprocessorDefinitions=BIND_MODE=3,EXTRA=2,BIND_SWITCH=0\n" +
+				(feature == 3 ? "[Parity.fx+copy]\nGain=0.6\nMode=6\nBoundSwitch=0\nKeyBoundSwitch=115,0,0,0\nPreprocessorDefinitions=BIND_MODE=4,EXTRA=7,LOCAL_OPTION=7\n" : "") +
+				(feature == 4 ? "[Parity.fx|Night]\nGain=0.5\nFlag=0\nMode=8\n" : ""));
 			const std::string original_preset = read_file(preset);
 			write_file(config,
 				"[GENERAL]\nAuroraAutoFeature=" + std::to_string(feature == 1) + "\nEffectSearchPaths=" + directory.u8string() + "\nPresetPath=" + preset.u8string() +
-				"\nIntermediateCachePath=" + directory.u8string() + "\nNoEffectCache=1\nEffectTimeDelay=250\nAuroraFeature=" + std::to_string(feature) +
+				"\nIntermediateCachePath=" + directory.u8string() + "\nNoEffectCache=" + (feature == 3 ? "0" : "1") + "\nEffectTimeDelay=250\nAuroraFeature=" + std::to_string(feature) +
 				"\nUIBindSupport=" + (ui_bind ? "1" : "0") +
 				"\n[OVERLAY]\nTutorialProgress=4\nShowFPS=0\nAutoSavePreset=" + (auto_save ? "1" : "0") +
 				"\n[INPUT]\nKeyEffects=117,0,0,0\nKeyNextFlair=120,0,0,0\nKeyReload=121,0,0,0\n" +
@@ -154,7 +170,15 @@ int main(int argc, char **argv)
 			require(value == (feature == 4 ? 0.5f : 0.25f), "Preset/flair uniform value is incorrect");
 			int mode = 0;
 			runtime->get_uniform_value_int(runtime->find_uniform_variable("Parity.fx", "Mode"), &mode, 1);
-			require(mode == 1, "ui_bind preset value did not load");
+			require(mode == (feature == 4 && !ui_bind ? 8 : 1), "Wrong base or flair uniform");
+			require((runtime->find_uniform_variable("Parity.fx", "CompiledMode") != 0) == ui_bind, "Saved uniform did not override the conflicting effect macro");
+			require((runtime->find_uniform_variable("Parity.fx", "ExternalOverride") == 0) == ui_bind, "Preset macro overrode the explicit default");
+			if (ui_bind)
+			{
+				int extra = 0;
+				runtime->get_uniform_value_int(runtime->find_uniform_variable("Parity.fx", "Extra"), &extra, 1);
+				require(extra == 2, "Effect macro fallback was ignored");
+			}
 			if (feature == 1)
 			{
 				// Internal reloads preserve edits. An explicit reload discards even pending auto-save writes.
@@ -175,6 +199,80 @@ int main(int argc, char **argv)
 				require(gain != 0, "Manual reload failed");
 				runtime->get_uniform_value_float(gain, &value, 1);
 				require(value == 0.25f && read_file(preset) == original_preset, "Manual reload did not discard the cached preset");
+			}
+			if (ui_bind)
+			{
+				// F5 belongs to the base effect. Its clone has a separate shortcut.
+				require(runtime->find_uniform_variable("Parity.fx", "CompiledSwitch") == 0, "Bound switch started enabled");
+				for (const bool expected : { true, false, true, false })
+				{
+					key(VK_F5);
+					run_for(1500);
+					unsigned int switches = 0, enabled = 0, children = 0, compiled = 0;
+					runtime->enumerate_uniform_variables(nullptr, [&](effect_runtime *, reshade::api::effect_uniform_variable item) {
+						char name[128] = {};
+						runtime->get_uniform_variable_name(item, name);
+						if (std::string(name) == "BoundSwitch")
+						{
+							bool state = false;
+							runtime->get_uniform_value_bool(item, &state, 1);
+							++switches;
+							enabled += state;
+						}
+						else if (std::string(name) == "Child")
+						{
+							int child = 0;
+							runtime->get_uniform_value_int(item, &child, 1);
+							require(child == 2, "Conditional binding did not recover its saved uniform");
+							++children;
+						}
+						else if (std::string(name) == "CompiledSwitch")
+							++compiled;
+					});
+					require(switches == (feature == 3 ? 2u : 1u), "Missing bound uniform after shortcut reload");
+					require(enabled == (expected ? 1u : 0u), "Shortcut did not toggle each bound uniform exactly once");
+					require(children == enabled && compiled == enabled, "Compiled child macro differs from the bound uniform");
+					char definition[32] = {};
+					require(runtime->get_preprocessor_definition_for_effect("Parity.fx", "BIND_CHILD", definition) == expected, "Conditional macro was not rebuilt or pruned");
+					if (expected)
+						require(std::string(definition) == "2", "Conditional macro inherited the root value");
+					const std::string saved = read_file(preset);
+					require(auto_save ? saved.find(expected ? "BIND_SWITCH=1" : "BIND_SWITCH=0") != std::string::npos : saved == original_preset,
+						"Bound shortcut did not honor the auto-save policy");
+				}
+				gain = runtime->find_uniform_variable("Parity.fx", "Gain");
+				require(gain != 0, "Effect missing after bound shortcut reload");
+			}
+			if (feature == 3)
+			{
+				const char *const clone = "Parity.fx+copy";
+				const auto check_clone = [&](int expected_mode, bool compiled) {
+					const auto handle = runtime->find_uniform_variable(clone, "Mode");
+					require(handle != 0, "Missing clone uniform");
+					char scope[64] = {};
+					runtime->get_uniform_variable_effect_name(handle, scope);
+					require(std::string(scope) == clone, "Wrong clone name");
+					int current = 0;
+					runtime->get_uniform_value_int(handle, &current, 1);
+					require(current == expected_mode, "Wrong clone binding");
+					require((runtime->find_uniform_variable(clone, "CompiledMode") != 0) == compiled, "Wrong compiled clone mode");
+					require(runtime->find_uniform_variable(clone, "CompiledLocal") != 0 && runtime->find_uniform_variable("Parity.fx", "CompiledLocal") == 0, "Ordinary macro leaked between instances");
+					require((runtime->find_uniform_variable("Parity.fx", "CompiledMode") != 0) == ui_bind, "Clone edit reconfigured the base effect");
+				};
+				check_clone(6, false);
+				key(VK_F4);
+				run_for(1200);
+				bool state = false;
+				runtime->get_uniform_value_bool(runtime->find_uniform_variable(clone, "BoundSwitch"), &state, 1);
+				require(state, "Clone shortcut was lost");
+				require((runtime->find_uniform_variable(clone, "Child") != 0) == ui_bind && runtime->find_uniform_variable("Parity.fx", "Child") == 0, "Clone shortcut affected the wrong shader");
+				runtime->set_preprocessor_definition_for_effect(clone, "BIND_MODE", "1");
+				run_for(1000);
+				check_clone(ui_bind ? 1 : 6, true);
+				runtime->set_preprocessor_definition_for_effect(clone, "BIND_MODE", nullptr);
+				run_for(1000);
+				check_clone(ui_bind ? 0 : 6, false);
+				gain = runtime->find_uniform_variable("Parity.fx", "Gain");
 			}
 			key(VK_F6);
 			require(!runtime->get_effects_state(), "Effects shortcut did not disable effects");
@@ -242,6 +340,11 @@ int main(int argc, char **argv)
 			};
 			if (ui_bind)
 				require(!section_contains("[Parity.fx]", "EXTRA="), "The base effect retained an orphan macro");
+			if (feature == 3)
+			{
+				require(section_contains("[Parity.fx+copy]", "EXTRA=7"), "Base reload cleared the clone macro");
+				require(section_contains("[Parity.fx+copy]", "KeyBoundSwitch=115") && section_contains("[Parity.fx]", "KeyBoundSwitch=116"), "Uniform shortcuts were merged");
+			}
 			require(read_file(exported).find("TechniqueGroup1=Main@Parity.fx") != std::string::npos, "Technique group was lost");
 			if (feature == 1)
 			{
@@ -321,10 +424,11 @@ int main(int argc, char **argv)
 				const fs::path clones = directory / "clones.ini";
 				write_file(clones, "Techniques=Main@Parity.fx,Main@Parity.fx+copy,Main@Parity.fx+copy2\n"
 					"TechniqueSorting=Main@Parity.fx+copy2,Main@Parity.fx+copy,Main@Parity.fx+copy2,Main@Parity.fx\n"
-					"[Parity.fx+copy]\nGain=0.5\n[Parity.fx+copy2]\nGain=0.875\n");
+					"[Parity.fx+copy]\nGain=0.5\n[Parity.fx+copy2]\nGain=0.875\nPreprocessorDefinitions=LOCAL_OPTION=7\n");
 				runtime->set_current_preset_path(clones.u8string().c_str());
 				const auto check_clones = [&](const fs::path &snapshot) {
 					run_for(1500);
+					require(runtime->find_uniform_variable("Parity.fx+copy", "CompiledLocal") == 0 && runtime->find_uniform_variable("Parity.fx+copy2", "CompiledLocal") != 0, "Wrong clone macros after changing presets or reloading");
 					unsigned int base = 0, copy = 0, copy2 = 0;
 					runtime->enumerate_techniques(nullptr, [&](effect_runtime *, reshade::api::effect_technique item) {
 						char name[64] = {};
@@ -370,6 +474,27 @@ int main(int argc, char **argv)
 				const std::string repaired_text = read_file(repaired_file);
 				require(repaired_text.find("TechniqueGroup2=Main@Parity.fx+AB") != std::string::npos &&
 					repaired_text.find("KeyMain@Parity.fx+AB=113") != std::string::npos, "Failed clone lost its group or shortcut");
+			}
+			if (scenario == 0)
+			{
+				const fs::path other = directory / "other.ini";
+				write_file(other, "Techniques=Main@Parity.fx\n[Parity.fx]\nMode=4\nPreprocessorDefinitions=BIND_MODE=1\n");
+				runtime->set_current_preset_path(other.u8string().c_str());
+				run_for(1000);
+				const auto check_mode = [&](int expected) {
+					const auto handle = runtime->find_uniform_variable("Parity.fx", "Mode");
+					require(handle != 0, "Bound uniform missing after reload");
+					runtime->get_uniform_value_int(handle, &mode, 1);
+					require(mode == expected, "Resolved uniform value differs after preset or API change");
+					require((runtime->find_uniform_variable("Parity.fx", "CompiledMode") != 0) == (expected == 1), "Compiled mode was not updated");
+				};
+				check_mode(4);
+				runtime->set_preprocessor_definition_for_effect("Parity.fx", "BIND_MODE", "1");
+				run_for(1000);
+				check_mode(1);
+				runtime->set_preprocessor_definition_for_effect("Parity.fx", "BIND_MODE", nullptr);
+				run_for(1000);
+				check_mode(0);
 			}
 			destroy(runtime);
 			require(read_file(config).find(scenario == 1 ? "PostSaveCommandEnabled=1" : "PostSaveCommandEnabled=0") != std::string::npos, "Screenshot command default/persistence is incorrect");

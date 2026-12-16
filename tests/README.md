@@ -50,6 +50,15 @@ instance-specific clone macros, and screenshot command configuration persistence
 With `UIBindSupport` both on and off, the reload shortcut must discard cached
 edits, including pending auto-save writes. Internal reloads must preserve
 unsaved edits in manual mode.
+Bound uniforms use explicit literal initializers matching their shader macro
+defaults. The saved instance uniform takes priority over the effect macro, then the
+literal default. Root and global definitions are not binding fallbacks.
+F5 toggles a parent binding on the base effect twice in both directions. The
+child uniform must recover its saved value when visible and lose its macro
+when hidden. GShade 3 clones use a separate F4 shortcut. The tests verify
+independent macro compilation, API updates and deletion, preset switches,
+and shortcut persistence with bindings enabled and disabled. GShade 3 cases
+also exercise the effect cache.
 
 ## GShade 3 clone lifecycle
 
@@ -70,8 +79,8 @@ both the base and its clone.
 For interactive coverage, use a shader with a shared texture. Create and
 enable clones A and AB, assign different values and shortcuts, then delete A.
 Verify that AB still renders, keeps its shortcut and survives a macro
-change on the base effect. Create C and check that it inherits no pending work or editor state
-from A. With automatic saving disabled, an internal reload must keep the
+change on the base effect. Create C and check that it inherits no pending work
+or editor state from A. With automatic saving disabled, an internal reload must keep the
 deletion in memory. Undo should restore A from disk. After saving, a full
 reload should restore only the saved instances.
 
