@@ -1422,7 +1422,7 @@ void reshade::runtime::load_current_preset()
 	else if (preset_classify != 1 && _aurora_feature != preset_classify)
 		_auto_save_preset = false;
 
-	bool aurora3_reload = false;
+	const bool from_update_effects = (_reload_remaining_effects == 0);
 	if (_aurora_feature == 3)
 	{
 		auto &check_tech_list = sorted_technique_list.empty() ? technique_list : sorted_technique_list;
@@ -1435,31 +1435,16 @@ void reshade::runtime::load_current_preset()
 				continue;
 			const std::string dup_id = tech.substr(p + 1);
 			const std::string effect_file = tech.substr(a + 1, p - a - 1);
-			// For a valid duplication, the corresponding effect should already exist.
-			auto base_effect_it = std::find_if(_effects.begin(), _effects.end(),
-				[&](const effect &ef) {
-					return ef.source_file.filename().u8string() == effect_file && ef.dup_id == "";
+			const auto base = std::find_if(_effects.cbegin(), _effects.cend(),
+				[&effect_file](const effect &item) {
+					return !item.vacant && item.dup_id.empty() && item.source_file.filename().u8string() == effect_file;
 				});
-			// Check if the duplication already exists
-			auto dup_effect_it = std::find_if(_effects.begin(), _effects.end(),
-				[&](const effect &ef) {
-					return ef.source_file.filename().u8string() == effect_file && ef.dup_id == dup_id;
-				});
-			if (base_effect_it == _effects.end() || dup_effect_it != _effects.end()) continue;
-			effect dup_effect;
-			// dup_effect.dup_id = dup_id;
-			dup_effect.source_file = base_effect_it->source_file;
-			dup_effect.included_files = base_effect_it->included_files;
-			_effects.emplace_back(dup_effect);
-			aurora3_reload = true;
-			_reload_remaining_effects = 1;
-			load_effect(dup_effect.source_file, ini_file::load_cache(_current_preset_path), _effects.size() - 1, 0, true, true);
-			_effects.back().dup_id = dup_id;
+			if (base != _effects.cend())
+				create_effect_clone(*base, dup_id, preset);
 		}
-
 	}
 
-	const bool check_reloads = aurora3_reload || (_reload_remaining_effects != 0 && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time));
+	const bool check_reloads = !from_update_effects && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time);
 
 	const auto has_external_macro = [&](const std::string &macro_name) -> bool {
 		if (const auto preset_it = preset_preprocessor_definitions.find({});
@@ -1490,6 +1475,9 @@ void reshade::runtime::load_current_preset()
 	for (size_t effect_index = 0; effect_index < _effects.size(); ++effect_index)
 	{
 		effect &effect = _effects[effect_index];
+		if (effect.vacant)
+			continue;
+
 		const std::string effect_name = effect_scope(effect);
 		auto [section, inserted] = preset_preprocessor_definitions.try_emplace(effect_name);
 		if (inserted)
@@ -1684,6 +1672,9 @@ void reshade::runtime::load_current_preset()
 
 	for (effect &effect : _effects)
 	{
+		if (effect.vacant)
+			continue;
+
 		const std::string scope_name = effect_scope(effect);
 		std::string effect_name = scope_name + build_postfix(effect, _aurora_feature == 4 ? 4 : 0);
 		if (_aurora_feature == 4)
@@ -2204,7 +2195,7 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 	attributes += "vendor=" + std::to_string(_vendor_id) + ';';
 	attributes += "device=" + std::to_string(_device_id) + ';';
 
-	const std::string effect_name = source_file.filename().u8string();
+	const std::string effect_name = source_file.filename().u8string() + build_postfix(_effects[effect_index], 3);
 
 	std::vector<std::pair<std::string, std::string>> preprocessor_definitions = _global_preprocessor_definitions;
 
@@ -2340,7 +2331,7 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 					const size_t at_pos = technique.find('@') + 1;
 					return at_pos == 0 || technique.find(effect_name, at_pos) == at_pos;
 				}) == techniques.cend()
-				&& !( _simplified_sorting && preset.has(effect_name + build_postfix(effect, _aurora_feature == 3 ? 3 : 0)));
+				&& !( _simplified_sorting && preset.has(effect_name));
 
 			if (effect.skipped)
 			{
@@ -3615,6 +3606,12 @@ void reshade::runtime::destroy_effect(size_t effect_index, bool unload)
 	// Lock here to be safe in case another effect is still loading
 	const std::unique_lock<std::shared_mutex> lock(_reload_mutex);
 
+#if RESHADE_GUI
+	// Techniques and textures are compacted independently of the effect slots.
+	_selected_technique = std::numeric_limits<size_t>::max();
+	_preview_texture = std::numeric_limits<size_t>::max();
+#endif
+
 	// No techniques from this effect are rendering anymore
 	effect.rendering = 0;
 
@@ -3651,6 +3648,113 @@ void reshade::runtime::destroy_effect(size_t effect_index, bool unload)
 	}
 
 	// Do not clear effect here, since it is common to be reused immediately
+}
+
+size_t reshade::runtime::allocate_effect_slot()
+{
+	if (_vacant_effect_count != 0)
+	{
+		const auto slot = std::find_if(_effects.begin(), _effects.end(),
+			[](const effect &item) { return item.vacant; });
+		assert(slot != _effects.end());
+		slot->vacant = false;
+		--_vacant_effect_count;
+		return std::distance(_effects.begin(), slot);
+	}
+
+	_effects.emplace_back();
+	return _effects.size() - 1;
+}
+bool reshade::runtime::create_effect_clone(const effect &source, const std::string &dup_id, const ini_file &preset)
+{
+	if (source.vacant || dup_id.empty() || std::any_of(_effects.cbegin(), _effects.cend(),
+			[&](const effect &item) { return item.dup_id == dup_id && item.source_file == source.source_file; }))
+		return false;
+
+	// Allocation can invalidate 'source', and 'load_effect' resets the destination during compilation.
+	const std::filesystem::path source_file = source.source_file;
+	const size_t index = allocate_effect_slot();
+	_effects[index].dup_id = dup_id;
+
+	// The worker pass preloads only physical files. Prime the clone before its first compilation.
+	const std::string scope = source_file.filename().u8string() + '+' + dup_id;
+	auto &definitions = _preset_preprocessor_definitions[scope];
+	definitions.clear();
+	preset.get(scope, "PreprocessorDefinitions", definitions);
+
+	// Preset restoration can run both inside and outside 'update_effects'.
+	const size_t remaining = _reload_remaining_effects.load();
+	_reload_remaining_effects = 1;
+	load_effect(source_file, preset, index, 0, true, true);
+	_reload_remaining_effects = remaining;
+	return true; // Failed compilations still occupy their slot and can be retried.
+}
+void reshade::runtime::remove_effect_clone(size_t effect_index)
+{
+	assert(effect_index < _effects.size() && !_effects[effect_index].dup_id.empty());
+	assert(_reload_remaining_effects == std::numeric_limits<size_t>::max());
+
+	ini_file &preset = ini_file::load_cache(_current_preset_path);
+	const std::string name = effect_scope(_effects[effect_index]);
+	_preset_preprocessor_definitions.erase(name);
+	preset.remove_section(name);
+
+	// Match the entire effect suffix so deleting "+A" cannot remove shortcuts for "+AB".
+	const std::string suffix = '@' + name;
+	std::vector<std::string> keys;
+	preset.get_section_keynames({}, keys);
+	for (const std::string &key : keys)
+		if (key.compare(0, 3, "Key") == 0 && key.size() >= suffix.size() && key.compare(key.size() - suffix.size(), suffix.size(), suffix) == 0)
+			preset.remove_key({}, key);
+
+	_graphics_queue->wait_idle();
+	destroy_effect(effect_index);
+
+	// Cancel every permutation before making this index available to another clone.
+	const auto targets_clone = [effect_index](const auto &request) { return request.first == effect_index; };
+	_reload_required_effects.erase(std::remove_if(_reload_required_effects.begin(), _reload_required_effects.end(), targets_clone), _reload_required_effects.end());
+	_reload_create_queue.erase(std::remove_if(_reload_create_queue.begin(), _reload_create_queue.end(), targets_clone), _reload_create_queue.end());
+
+#if RESHADE_GUI
+	const size_t invalid = std::numeric_limits<size_t>::max();
+	if (_focused_effect == effect_index)
+		_focused_effect = invalid;
+	if (opened_effect_tab == effect_index)
+		opened_effect_tab = invalid;
+	if (_uniform_binding_updated == effect_index)
+		_uniform_binding_updated = invalid;
+#ifdef AURORA_PRO
+	if (_preset_section_editing == effect_index)
+	{
+		_preset_section_editing = invalid;
+		_preset_section_modified = false;
+		_preset_section_text.clear();
+	}
+#endif
+
+	// Keep unsaved source edits attached to the base file. Generated code belongs to this instance only.
+	for (auto it = _editors.begin(); it != _editors.end();)
+	{
+		if (it->effect_index == effect_index)
+		{
+			if (it->generated)
+			{
+				it = _editors.erase(it);
+				continue;
+			}
+			const auto base = std::find_if(_effects.cbegin(), _effects.cend(),
+				[&](const effect &item) { return item.dup_id.empty() && item.source_file == _effects[effect_index].source_file; });
+			it->effect_index = base == _effects.cend() ? invalid : std::distance(_effects.cbegin(), base);
+			it->dup_id.clear();
+		}
+		++it;
+	}
+#endif
+
+	// Other effects (including texture owners) keep their indices until a full reload.
+	_effects[effect_index] = {};
+	_effects[effect_index].vacant = true;
+	++_vacant_effect_count;
 }
 
 void reshade::runtime::load_textures(size_t effect_index)
@@ -4227,6 +4331,12 @@ void reshade::runtime::destroy_effects()
 #if RESHADE_GUI
 	_effect_filter[0] = '\0';
 	_preview_texture = std::numeric_limits<size_t>::max();
+	_focused_effect = opened_effect_tab = _uniform_binding_updated = _selected_technique = std::numeric_limits<size_t>::max();
+#ifdef AURORA_PRO
+	_preset_section_editing = std::numeric_limits<size_t>::max();
+	_preset_section_modified = false;
+	_preset_section_text.clear();
+#endif
 #endif
 
 	// Reset the effect creation queue
@@ -4238,10 +4348,12 @@ void reshade::runtime::destroy_effects()
 	_graphics_queue->wait_idle();
 
 	for (size_t effect_index = 0; effect_index < _effects.size(); ++effect_index)
-		destroy_effect(effect_index);
+		if (!_effects[effect_index].vacant)
+			destroy_effect(effect_index);
 
 	// Reset the effect list after all resources have been destroyed
 	_effects.clear();
+	_vacant_effect_count = 0;
 
 	// Clean up sampler objects
 	for (const auto &[hash, sampler] : _effect_sampler_states)
@@ -4429,6 +4541,8 @@ void reshade::runtime::update_effects()
 				assert(_reload_required_effects.empty());
 				break;
 			}
+			if (_effects[effect_index].vacant)
+				continue;
 
 			if (permutation_index == 0)
 			{
@@ -4476,7 +4590,8 @@ void reshade::runtime::update_effects()
 #endif
 
 		_last_reload_time = std::chrono::high_resolution_clock::now();
-		_reload_remaining_effects = std::numeric_limits<size_t>::max();
+		if (_reload_remaining_effects == 0)
+			_reload_remaining_effects = std::numeric_limits<size_t>::max();
 
 #if RESHADE_GUI
 		// Update all code editors after a reload
@@ -4484,7 +4599,8 @@ void reshade::runtime::update_effects()
 		{
 			if (const auto it = std::find_if(_effects.cbegin(), _effects.cend(),
 					[&instance](const effect &effect) {
-						return effect.source_file == instance.file_path || std::find(effect.included_files.begin(), effect.included_files.end(), instance.file_path) != effect.included_files.end();
+						return !effect.vacant && effect.dup_id == instance.dup_id &&
+							(effect.source_file == instance.file_path || std::find(effect.included_files.begin(), effect.included_files.end(), instance.file_path) != effect.included_files.end());
 					});
 				it != _effects.cend())
 			{
@@ -4495,6 +4611,12 @@ void reshade::runtime::update_effects()
 					open_code_editor(instance);
 				else
 					// Those editors referencing assembly will be updated in a separate step below
+					instance.editor.clear_text();
+			}
+			else
+			{
+				instance.effect_index = std::numeric_limits<size_t>::max();
+				if (instance.generated)
 					instance.editor.clear_text();
 			}
 		}
@@ -4508,6 +4630,8 @@ void reshade::runtime::update_effects()
 	// Pop an effect from the queue
 	const auto [effect_index, permutation_index] = _reload_create_queue.back();
 	_reload_create_queue.pop_back();
+	if (effect_index >= _effects.size() || _effects[effect_index].vacant)
+		return;
 	effect &effect = _effects[effect_index];
 
 	if (!create_effect(effect_index, permutation_index))
@@ -4531,10 +4655,8 @@ void reshade::runtime::update_effects()
 	// Update assembly in all code editors after a reload
 	for (editor_instance &instance : _editors)
 	{
-		if (!instance.generated || instance.entry_point_name.empty() || instance.permutation_index != permutation_index || instance.file_path != effect.source_file)
+		if (!instance.generated || instance.entry_point_name.empty() || instance.permutation_index != permutation_index || instance.effect_index != effect_index)
 			continue;
-
-		assert(instance.effect_index == effect_index);
 
 		const effect::permutation &permutation = effect.permutations[permutation_index];
 

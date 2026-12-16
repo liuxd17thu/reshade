@@ -180,6 +180,25 @@ int main(int argc, char **argv)
 			runtime->reload_effect_next_frame("Parity.fx");
 			run_for(1500);
 			require(runtime->find_uniform_variable("Parity.fx", "Gain") != 0 && runtime->find_uniform_variable("Parity.fx", "Extra") == 0, "Single-effect reload failed");
+			if (feature == 3)
+			{
+				// A base-only reload appends its techniques after the clone's in storage.
+				for (const char *scope : { "Parity.fx", "Parity.fx+copy" })
+				{
+					const auto found = runtime->find_technique(scope, "Main");
+					require(found != 0, "Missing technique in the requested instance");
+					char name[64] = {};
+					runtime->get_technique_effect_name(found, name);
+					require(std::string(name) == scope, "Technique lookup returned a sibling instance");
+
+					unsigned int matches = 0;
+					runtime->enumerate_techniques(scope, [&](effect_runtime *, reshade::api::effect_technique item) {
+						require(item == found, "Filtered enumeration returned a sibling technique");
+						++matches;
+					});
+					require(matches == 1, "Filtered technique count is incorrect");
+				}
+			}
 			const fs::path exported = directory / "exported.ini";
 			runtime->export_current_preset(exported.u8string().c_str());
 			const std::string saved_preset = read_file(exported);
@@ -189,6 +208,38 @@ int main(int argc, char **argv)
 			};
 			require(!section_contains("[Parity.fx]", "EXTRA="), "The base effect retained an orphan macro");
 			require(read_file(exported).find("TechniqueGroup1=Main@Parity.fx") != std::string::npos, "Technique group was lost");
+			if (feature == 3)
+			{
+				// Restore a new clone from an idle runtime and again while finalizing a full reload.
+				const fs::path clones = directory / "clones.ini";
+				write_file(clones, "Techniques=Main@Parity.fx,Main@Parity.fx+copy,Main@Parity.fx+copy2\n"
+					"TechniqueSorting=Main@Parity.fx+copy2,Main@Parity.fx+copy,Main@Parity.fx+copy2,Main@Parity.fx\n"
+					"[Parity.fx+copy]\nGain=0.5\n[Parity.fx+copy2]\nGain=0.875\n");
+				runtime->set_current_preset_path(clones.u8string().c_str());
+				const auto check_clones = [&](const fs::path &snapshot) {
+					run_for(1500);
+					unsigned int base = 0, copy = 0, copy2 = 0;
+					runtime->enumerate_techniques(nullptr, [&](effect_runtime *, reshade::api::effect_technique item) {
+						char name[64] = {};
+						runtime->get_technique_effect_name(item, name);
+						require(runtime->get_technique_state(item), "Restored technique is disabled");
+						base += std::string(name) == "Parity.fx";
+						copy += std::string(name) == "Parity.fx+copy";
+						copy2 += std::string(name) == "Parity.fx+copy2";
+					});
+					require(base == 1 && copy == 1 && copy2 == 1, "Missing or duplicated GS3 instance");
+					runtime->export_current_preset(snapshot.u8string().c_str());
+					const std::string contents = read_file(snapshot);
+					const auto has_gain = [&](const std::string &section, const std::string &expected) {
+						const size_t start = contents.find(section);
+						return start != std::string::npos && contents.find(expected, start) < contents.find('[', start + 1);
+					};
+					require(has_gain("[Parity.fx+copy]", "Gain=0.500000") && has_gain("[Parity.fx+copy2]", "Gain=0.875000"), "Clone values were mixed up");
+				};
+				check_clones(directory / "clones-export.ini");
+				runtime->reload_effect_next_frame(nullptr);
+				check_clones(directory / "clones-reloaded.ini");
+			}
 			destroy(runtime);
 			require(read_file(config).find(scenario == 1 ? "PostSaveCommandEnabled=1" : "PostSaveCommandEnabled=0") != std::string::npos, "Screenshot command default/persistence is incorrect");
 			std::cout << "PASS feature=" << feature << " auto_save=" << auto_save << '\n';

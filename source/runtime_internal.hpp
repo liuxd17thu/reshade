@@ -260,5 +260,6 @@ namespace reshade
 		std::unordered_map<std::string, std::pair<std::string, std::string>> definition_bindings;
 		std::string dup_id = "";
 		bool flair_touched = false;
+		bool vacant = false; // Only permanently removed clones release their slot
 	};
 }

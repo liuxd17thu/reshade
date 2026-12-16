@@ -1269,15 +1269,16 @@ void reshade::runtime::draw_gui()
 			ImGuiWindowFlags_NoDocking |
 			ImGuiWindowFlags_NoFocusOnAppearing);
 
+		const size_t total_effects = _effects.size() - _vacant_effect_count;
+		const size_t remaining_effects = _reload_remaining_effects.load() == std::numeric_limits<size_t>::max() ? 0 : std::min(_reload_remaining_effects.load(), total_effects);
 		if (show_spinner)
 		{
-			const auto remaining_effects = (_reload_remaining_effects.load() == std::numeric_limits<size_t>::max()) ? 0 : _reload_remaining_effects.load();
-			imgui::aurora_progress((_effects.size() - remaining_effects) / float(_effects.size()), 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
+			imgui::aurora_progress((total_effects - remaining_effects) / float(std::max<size_t>(1, total_effects)), 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
 			ImGui::SameLine();
 			auto cursorY = ImGui::GetCursorPosY();
 			ImGui::SetCursorPosY(cursorY + ImGui::GetTextLineHeight());
 			ImGui::PushStyleColor(ImGuiCol_Text, reinterpret_cast<ImVec4 &>(_fps_col));
-			ImGui::Text("%d / %d", _effects.size() - remaining_effects, _effects.size());
+			ImGui::Text("%zu / %zu", total_effects - remaining_effects, total_effects);
 			ImGui::PopStyleColor();
 		}
 		else
@@ -1301,9 +1302,9 @@ void reshade::runtime::draw_gui()
 
 			ImGui::Spacing();
 
-			if (_reload_remaining_effects != 0 && _reload_remaining_effects != std::numeric_limits<size_t>::max())
+			if (remaining_effects != 0)
 			{
-				ImGui::ProgressBar((_effects.size() - _reload_remaining_effects) / float(_effects.size()), ImVec2(ImGui::GetContentRegionAvail().x, 0), "");
+				ImGui::ProgressBar((total_effects - remaining_effects) / float(total_effects), ImVec2(ImGui::GetContentRegionAvail().x, 0), "");
 				ImGui::SameLine(15);
 				ImGui::Text(_(
 					"Compiling (%zu effects remaining) ... "
@@ -2237,11 +2238,11 @@ void reshade::runtime::draw_gui_home()
 	if (_reload_remaining_effects != std::numeric_limits<size_t>::max())
 	{
 		ImGui::SetCursorPos(ImGui::GetWindowSize() * 0.5f - ImVec2(31.5, 21.0));
-		// imgui::spinner((_effects.size() - _reload_remaining_effects) / float(_effects.size()), 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
-		const size_t remaining_effects = (_reload_remaining_effects.load() == std::numeric_limits<size_t>::max()) ? 0 : _reload_remaining_effects.load();
-		imgui::aurora_progress((_effects.size() - remaining_effects) / float(_effects.size()), 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
+		const size_t total_effects = _effects.size() - _vacant_effect_count;
+		const size_t remaining_effects = std::min(_reload_remaining_effects.load(), total_effects);
+		imgui::aurora_progress((total_effects - remaining_effects) / float(std::max<size_t>(1, total_effects)), 16.0f * ImGui::GetFontSize() / 13, 10.0f * ImGui::GetFontSize() / 13);
 		char buf[32] = "";
-		ImFormatString(buf, 32, "%d / %d", _effects.size() - remaining_effects, _effects.size());
+		ImFormatString(buf, 32, "%zu / %zu", total_effects - remaining_effects, total_effects);
 		ImGui::SetCursorPosX(ImGui::GetWindowSize().x * 0.5f - ImGui::CalcTextSize(buf).x * 0.5f);
 		ImGui::TextUnformatted(buf);
 		return; // Cannot show techniques and variables while effects are loading, since they are being modified in other threads during that time
@@ -4027,8 +4028,10 @@ void reshade::runtime::draw_gui_addons()
 
 void reshade::runtime::draw_variable_editor()
 {
-	static std::string preset_section_text = "\0";
-	static bool preset_section_modified = false;
+#ifdef AURORA_PRO
+	std::string &preset_section_text = _preset_section_text;
+	bool &preset_section_modified = _preset_section_modified;
+#endif
 
 	ImGui::BeginDisabled(_is_in_preset_transition);
 
@@ -4964,7 +4967,7 @@ void reshade::runtime::draw_technique_editor()
 		{
 			const effect &effect = _effects[effect_index];
 
-			if (effect.compiled || effect.skipped)
+			if (effect.vacant || effect.compiled || effect.skipped)
 				continue;
 
 			ImGui::BeginDisabled();
@@ -5246,6 +5249,7 @@ void reshade::runtime::draw_technique_editor()
 				ImGui::TextUnformatted(tech.name.c_str(), tech.name.c_str() + tech.name.size());
 				if (_aurora_feature == 3)
 				{
+					ImGui::BeginDisabled(is_loading());
 					ImGui::SameLine(ImGui::GetContentRegionAvail().x - 2 * button_size);
 					if (ImGui::Button(ICON_FK_PLUS ICON_FK_COPY, ImVec2(button_size, 0)))
 						ImGui::OpenPopup("##Create Duplicate");
@@ -5272,6 +5276,7 @@ void reshade::runtime::draw_technique_editor()
 							ImGui::CloseCurrentPopup();
 						}
 					}
+					ImGui::EndDisabled();
 				}
 
 				// Check if maybe removable: no technique of the same effect is enabled, has a group or a shortcut key
@@ -5611,63 +5616,33 @@ void reshade::runtime::draw_technique_editor()
 			_preset_is_modified = true;
 	}
 
-	if (_aurora_feature == 3) {
-		// Build effect duplication
-		auto size = _effects.size();
-		if (make_effect_dup < size)
+	if (_aurora_feature == 3 && !is_loading() && !_is_in_preset_transition)
+	{
+		bool changed = false;
+		if (make_effect_dup < _effects.size() && create_effect_clone(_effects[make_effect_dup], make_dup_name, ini_file::load_cache(_current_preset_path)))
 		{
 			_show_splash = false;
-
-			auto source_name = _effects[make_effect_dup].source_file.filename().u8string();
-			auto exists = std::find_if(_effects.begin(), _effects.end(), [&](const effect &ef) {
-				return ef.dup_id == make_dup_name && ef.source_file.filename().u8string() == source_name;
-			}) != _effects.end();
-			if (!exists)
-			{
-				reshade::effect dup_effect;
-				dup_effect.source_file = _effects[make_effect_dup].source_file;
-				dup_effect.included_files = _effects[make_effect_dup].included_files;
-				// dup_effect.dup_id = std::move(make_dup_name);
-				_effects.emplace_back(dup_effect);
-				_reload_remaining_effects = 1;
-				load_effect(dup_effect.source_file, ini_file::load_cache(_current_preset_path), _effects.size() - 1, 0, true, true);
-				_effects.back().dup_id = make_dup_name;
-#if RESHADE_ADDON
-				invoke_addon_event<addon_event::reshade_reloaded_effects>(this);
-#endif
-			}
+			_reload_remaining_effects = 0; // Apply the preset in 'update_effects' next frame.
+			changed = true;
 		}
-		// Remove effect duplication
-		if (remove_effect_dup < size)
+		else if (remove_effect_dup < _effects.size())
 		{
-			ini_file &preset = ini_file::load_cache(_current_preset_path);
-			const std::string name = _effects[remove_effect_dup].source_file.filename().u8string()
-				+ build_postfix(_effects[remove_effect_dup], _aurora_feature);
-			preset.remove_section(name);
+			remove_effect_clone(remove_effect_dup);
+			// The statistics window may already have drawn textures destroyed above.
+			if (ImGuiWindow *const statistics_window = ImGui::FindWindowByName("###statistics"))
+				statistics_window->DrawList->CmdBuffer.clear();
+			changed = true;
+		}
 
-			std::vector<std::string> keys;
-			preset.get_section_keynames("", keys);
-			for (auto & iter : keys)
-				if (iter.substr(0, 3) == "Key" && iter.find(name) != std::string::npos)
-					preset.remove_key("", iter);
-
-			destroy_effect(remove_effect_dup);
+		if (changed)
+		{
+			// Internal reloads read the cache even when writing to disk is manual.
+			save_current_preset();
+			if (!_auto_save_preset)
+				_preset_is_modified = true;
 #if RESHADE_ADDON
 			invoke_addon_event<addon_event::reshade_reloaded_effects>(this);
 #endif
-			for (auto &tech : _techniques)
-				if (tech.effect_index > remove_effect_dup)
-					tech.effect_index -= 1;
-			_effects.erase(_effects.begin() + remove_effect_dup);
-		}
-		if (make_effect_dup < size || remove_effect_dup < size)
-		{
-			if (_auto_save_preset)
-				save_current_preset();
-			else
-				_preset_is_modified = true;
-			make_effect_dup = std::numeric_limits<size_t>::max();
-			remove_effect_dup = std::numeric_limits<size_t>::max();
 		}
 	}
 
@@ -5746,7 +5721,7 @@ void reshade::runtime::open_code_editor(size_t effect_index, size_t permutation_
 	}
 	else
 	{
-		editor_instance instance { effect_index, permutation_index, path, entry_point, true, true };
+		editor_instance instance { effect_index, permutation_index, path, entry_point, true, true, _effects[effect_index].dup_id };
 		open_code_editor(instance);
 		_editors.push_back(std::move(instance));
 	}
@@ -5766,7 +5741,7 @@ void reshade::runtime::open_code_editor(size_t effect_index, const std::filesyst
 	}
 	else
 	{
-		editor_instance instance { effect_index, std::numeric_limits<size_t>::max(), path, std::string(), true, false };
+		editor_instance instance { effect_index, std::numeric_limits<size_t>::max(), path, std::string(), true, false, _effects[effect_index].dup_id };
 		open_code_editor(instance);
 		_editors.push_back(std::move(instance));
 	}

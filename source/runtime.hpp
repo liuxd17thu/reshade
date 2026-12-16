@@ -196,6 +196,9 @@ namespace reshade
 		bool load_effect(const std::filesystem::path &source_file, const class ini_file &preset, size_t effect_index, size_t permutation_index, bool force_load = false, bool preprocess_required = false);
 		bool create_effect(size_t effect_index, size_t permutation_index);
 		void destroy_effect(size_t effect_index, bool unload = true);
+		size_t allocate_effect_slot();
+		bool create_effect_clone(const effect &source, const std::string &dup_id, const class ini_file &preset);
+		void remove_effect_clone(size_t effect_index);
 
 		void load_textures(size_t effect_index);
 		bool create_texture(texture &texture);
@@ -328,6 +331,7 @@ namespace reshade
 		std::string _target_flair = ":";
 		std::string _description;
 		std::vector<effect> _effects;
+		size_t _vacant_effect_count = 0; // Progress must not inspect effects being compiled by worker threads
 		std::vector<texture> _textures;
 		std::vector<technique> _techniques;
 		std::vector<size_t> _technique_sorting;
@@ -492,6 +496,8 @@ namespace reshade
 		bool _variable_editor_tabs = true;
 #ifdef AURORA_PRO
 		size_t _preset_section_editing = std::numeric_limits<size_t>::max();
+		std::string _preset_section_text;
+		bool _preset_section_modified = false;
 #endif
 		size_t _uniform_binding_updated = std::numeric_limits<size_t>::max();
 		bool _inherit_current_preset = false;
@@ -549,6 +555,7 @@ namespace reshade
 			std::string entry_point_name;
 			bool selected = false;
 			bool generated = false;
+			std::string dup_id;
 			imgui::code_editor editor;
 		};
 

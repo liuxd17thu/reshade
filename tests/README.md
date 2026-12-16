@@ -48,5 +48,21 @@ API saves, clone restoration, flair switching, technique group preservation,
 single-effect reloads, orphan binding cleanup without opening the overlay,
 instance-specific clone macros, and screenshot command configuration persistence.
 
+## GShade 3 clone lifecycle
+
+The WARP test loads two clones with distinct values and a repeated sorting
+entry, then repeats the checks after a full reload. Each instance must appear
+exactly once with its own settings. After reloading just the base effect, the
+test checks that technique lookup, enumeration and reported names agree for
+both the base and its clone.
+
+For interactive coverage, use a shader with a shared texture. Create and
+enable clones A and AB, assign different values and shortcuts, then delete A.
+Verify that AB still renders, keeps its shortcut and survives a macro
+change on the base effect. Create C and check that it inherits no pending work or editor state
+from A. With automatic saving disabled, an internal reload must keep the
+deletion in memory. Undo should restore A from disk. After saving, a full
+reload should restore only the saved instances.
+
 This exercises the D3D11 runtime and public API; it does not replace game tests
 for other graphics APIs or interactive checks of overlay rendering.

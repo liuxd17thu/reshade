@@ -70,11 +70,11 @@ void reshade::runtime::enumerate_uniform_variables(const char *effect_name_in, v
 	if (is_loading())
 		return;
 
-	const std::filesystem::path effect_name = effect_name_in != nullptr ? std::filesystem::u8path(effect_name_in) : std::filesystem::path();
+	const std::string_view effect_name = effect_name_in != nullptr ? effect_name_in : "";
 
 	for (const effect &effect : _effects)
 	{
-		if (effect_name_in != nullptr && effect.source_file.filename() != effect_name)
+		if (effect.vacant || (effect_name_in != nullptr && effect_scope(effect) != effect_name))
 			continue;
 
 		for (const uniform &variable : effect.uniforms)
@@ -90,12 +90,12 @@ reshade::api::effect_uniform_variable reshade::runtime::find_uniform_variable(co
 	if (is_loading() || variable_name_in == nullptr)
 		return { 0 };
 
-	const std::filesystem::path effect_name = effect_name_in != nullptr ? std::filesystem::u8path(effect_name_in) : std::filesystem::path();
+	const std::string_view effect_name = effect_name_in != nullptr ? effect_name_in : "";
 	const std::string_view variable_name(variable_name_in);
 
 	for (const effect &effect : _effects)
 	{
-		if (effect_name_in != nullptr && effect.source_file.filename() != effect_name)
+		if (effect.vacant || (effect_name_in != nullptr && effect_scope(effect) != effect_name))
 			continue;
 
 		for (const uniform &variable : effect.uniforms)
@@ -194,7 +194,7 @@ void reshade::runtime::get_uniform_variable_effect_name(api::effect_uniform_vari
 
 	if (const auto variable = reinterpret_cast<const uniform *>(handle.handle))
 	{
-		const std::string effect_name = _effects[variable->effect_index].source_file.filename().u8string();
+		const std::string effect_name = effect_scope(_effects[variable->effect_index]);
 
 		if (value == nullptr)
 		{
@@ -754,13 +754,13 @@ void reshade::runtime::enumerate_techniques(const char *effect_name_in, void(*ca
 	if (is_loading())
 		return;
 
-	const std::filesystem::path effect_name = effect_name_in != nullptr ? std::filesystem::u8path(effect_name_in) : std::filesystem::path();
+	const std::string_view effect_name = effect_name_in != nullptr ? effect_name_in : "";
 
 	for (size_t technique_index : _technique_sorting)
 	{
 		const technique &technique = _techniques[technique_index];
 
-		if (effect_name_in != nullptr && _effects[technique.effect_index].source_file.filename() != effect_name)
+		if (effect_name_in != nullptr && effect_scope(_effects[technique.effect_index]) != effect_name)
 			continue;
 
 		callback(this, { reinterpret_cast<uintptr_t>(&technique) }, user_data);
@@ -772,12 +772,12 @@ reshade::api::effect_technique reshade::runtime::find_technique(const char *effe
 	if (is_loading() || technique_name_in == nullptr)
 		return { 0 };
 
-	const std::filesystem::path effect_name = effect_name_in != nullptr ? std::filesystem::u8path(effect_name_in) : std::filesystem::path();
+	const std::string_view effect_name = effect_name_in != nullptr ? effect_name_in : "";
 	const std::string_view technique_name(technique_name_in);
 
 	for (const technique &technique : _techniques)
 	{
-		if (effect_name_in != nullptr && _effects[technique.effect_index].source_file.filename() != effect_name)
+		if (effect_name_in != nullptr && effect_scope(_effects[technique.effect_index]) != effect_name)
 			continue;
 
 		if (technique.name != technique_name)
@@ -818,9 +818,7 @@ void reshade::runtime::get_technique_effect_name(api::effect_technique handle, c
 
 	if (const auto tech = reinterpret_cast<const technique *>(handle.handle))
 	{
-		std::string effect_name = _effects[tech->effect_index].source_file.filename().u8string();
-		if (_aurora_feature == 3 && _effects[tech->effect_index].dup_id != "")
-			effect_name += "+" + _effects[tech->effect_index].dup_id;
+		const std::string effect_name = effect_scope(_effects[tech->effect_index]);
 
 		if (value == nullptr)
 		{
@@ -1117,7 +1115,7 @@ void reshade::runtime::set_preprocessor_definition_for_effect(const char *effect
 			// Match the exact instance, including the GShade 3 clone suffix.
 			for (size_t index = 0; index < _effects.size(); ++index)
 			{
-				if (effect_scope(_effects[index]) != effect_name)
+				if (_effects[index].vacant || effect_scope(_effects[index]) != effect_name)
 					continue;
 				const auto request = std::make_pair(index, size_t(0));
 				if (!all_effects && std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
@@ -1512,8 +1510,8 @@ void reshade::runtime::reload_effect_next_frame(const char *effect_name)
 	}
 
 	if (auto it = std::find_if(_effects.cbegin(), _effects.cend(),
-			[effect_name = std::filesystem::u8path(effect_name)](const effect &effect) {
-				return effect.source_file.filename() == effect_name;
+			[this, effect_name](const effect &effect) {
+				return !effect.vacant && effect_scope(effect) == effect_name;
 			});
 		it != _effects.cend())
 	{
