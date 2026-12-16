@@ -4223,19 +4223,32 @@ void reshade::runtime::draw_variable_editor()
 			{
 				// Init Textbox content
 				preset.get(effect_name, section);
-				if (_aurora_feature == 4 && scope_name != effect_name && !effect.definition_bindings.empty())
+				if (_aurora_feature == 4 && scope_name != effect_name)
 				{
-					// Get ui_bind uniforms from base
-					for (const auto &bind : effect.definition_bindings)
+					// Flairs inherit the base definitions even when bindings are disabled.
+					std::vector<std::string> base_pp;
+					if (preset.get(scope_name, "PreprocessorDefinitions", base_pp))
+						section["PreprocessorDefinitions"] = std::move(base_pp);
+					else
+						section.erase("PreprocessorDefinitions");
+				}
+				if (_ui_bind_support)
+				{
+					for (const auto &[variable_name, binding] : effect.definition_bindings)
 					{
-						std::string dat;
-						if (preset.get(scope_name, bind.first, dat))
-							preset.set(effect_name, bind.first, dat);
-						preset.get(scope_name, "PreprocessorDefinitions", dat);
-						preset.set(effect_name, "PreprocessorDefinitions", dat);
+						if (binding.second.empty())
+							continue;
+						section[variable_name] = { binding.second };
+						auto &definitions = section["PreprocessorDefinitions"];
+						const auto entry = std::find_if(definitions.begin(), definitions.end(),
+							[&](const std::string &definition) { return definition.substr(0, definition.find('=')) == binding.first; });
+						const std::string resolved = binding.first + '=' + binding.second;
+						if (entry != definitions.end())
+							*entry = resolved;
+						else
+							definitions.push_back(resolved);
 					}
 				}
-				preset.get(effect_name, section);
 				preset.export_section(section, preset_section_text);
 			}
 
@@ -4257,7 +4270,7 @@ void reshade::runtime::draw_variable_editor()
 				_preset_section_editing = std::numeric_limits<size_t>::max();
 			}
 
-			if (ImGui::Button((ICON_FK_OK"##" + effect_name).c_str(), ImVec2(edit_button_width, 3.5f * ImGui::GetFontSize())))
+			if (ImGui::Button((ICON_FK_OK"##" + effect_name).c_str(), ImVec2(edit_button_width, 3.5f * ImGui::GetFontSize())) && !is_loading())
 			{
 				auto ss = std::stringstream(preset_section_text);
 				std::vector<std::string> lines {}; std::string tmp;
@@ -4267,39 +4280,74 @@ void reshade::runtime::draw_variable_editor()
 
 				preset.import_section(lines, section);
 
-				if (section.count("PreprocessorDefinitions"))
+				std::vector<std::pair<std::string, std::string>> updated_pp;
+				if (const auto pp_it = section.find("PreprocessorDefinitions"); pp_it != section.end())
 				{
-					auto &new_pp = section["PreprocessorDefinitions"];
-					std::vector<std::string> raw_effect_pp;
-					preset.get(scope_name, "PreprocessorDefinitions", raw_effect_pp);
-					if (!((raw_effect_pp.size() == new_pp.size()) && std::equal(new_pp.begin(), new_pp.end(), raw_effect_pp.begin())))
+					for (const std::string &entry : pp_it->second)
 					{
-						_uniform_binding_updated = effect_index;
+						if (entry.empty())
+							continue;
+						if (const size_t eq = entry.find('='); eq != std::string::npos)
+							updated_pp.emplace_back(entry.substr(0, eq), entry.substr(eq + 1));
+						else
+							updated_pp.emplace_back(entry, std::string());
 					}
-					// Base Flair <<-- Preprocessor Text
-					preset.set(scope_name, "PreprocessorDefinitions", section["PreprocessorDefinitions"]);
+					section.erase(pp_it);
 				}
 
-				for (auto &bind : effect.definition_bindings)
+				if (_ui_bind_support)
 				{
-					if (section.count(bind.first)) // base flair <- Section Text
+					for (auto &[variable_name, binding] : effect.definition_bindings)
 					{
-						if (scope_name != effect_name) // flair?
+						const auto macro = std::find_if(updated_pp.begin(), updated_pp.end(),
+							[&](const auto &entry) { return entry.first == binding.first; });
+						const auto uniform_it = section.find(variable_name);
+						const std::string value = uniform_it != section.end() && !uniform_it->second.empty() ? uniform_it->second.front() : std::string();
+
+						// An explicit uniform edit wins a conflict. A macro-only edit updates its uniform.
+						if (macro != updated_pp.end() && (uniform_it == section.end() || (value == binding.second && !macro->second.empty())))
+							binding.second = macro->second;
+						else
+							binding.second = value;
+
+						if (binding.second.empty())
 						{
-							preset.set(scope_name, bind.first, section.at(bind.first));
-							section.erase(bind.first);
+							if (macro != updated_pp.end())
+								updated_pp.erase(macro);
+							section.erase(variable_name);
+							if (scope_name != effect_name)
+								preset.remove_key(scope_name, variable_name);
+							continue;
 						}
-						bind.second.second = section.at(bind.first)[0];
+
+						if (macro != updated_pp.end())
+							macro->second = binding.second;
+						else
+							updated_pp.emplace_back(binding);
+						if (scope_name == effect_name)
+							section[variable_name] = { binding.second };
+						else
+						{
+							preset.set(scope_name, variable_name, binding.second);
+							section.erase(variable_name);
+						}
 					}
 				}
 
 				preset.remove_section(effect_name);
-				preset.set(effect_name, section);
+				if (!section.empty())
+					preset.set(effect_name, section);
+				if (scope_name != effect_name)
+					effect.flair_touched = !section.empty();
 
-				preset.get(scope_name, "PreprocessorDefinitions", _preset_preprocessor_definitions[scope_name]);
-				reload_effect(_preset_section_editing);
-
-				_preset_is_modified = (!_auto_save_preset) && preset_section_modified;
+				if (updated_pp.empty())
+					preset.remove_key(scope_name, "PreprocessorDefinitions");
+				else
+					preset.set(scope_name, "PreprocessorDefinitions", updated_pp);
+				_preset_preprocessor_definitions[scope_name] = std::move(updated_pp);
+				reload_effect(effect_index);
+				if (!_auto_save_preset && preset_section_modified)
+					_preset_is_modified = true;
 				preset_section_modified = false;
 				_preset_section_editing = std::numeric_limits<size_t>::max();
 			}
