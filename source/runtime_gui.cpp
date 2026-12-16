@@ -4960,6 +4960,19 @@ void reshade::runtime::draw_technique_editor()
 
 	ImGui::BeginDisabled(_is_in_preset_transition);
 
+	size_t remove_effect_dup = std::numeric_limits<size_t>::max();
+	const float button_size = ImGui::GetFontSize() * 3.0f;
+	const auto draw_remove_clone_button = [&](size_t effect_index) {
+		ImGui::SameLine(18.0f * ImGui::GetFontSize() - button_size + _imgui_context->Style.WindowPadding.x);
+		ImGui::BeginDisabled(is_loading() || _is_in_preset_transition);
+		if (ImGui::Button(ICON_FK_MINUS ICON_FK_COPY, ImVec2(button_size, 0)))
+		{
+			remove_effect_dup = effect_index;
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::EndDisabled();
+	};
+
 	if (!_last_reload_successful)
 	{
 		// Add fake items at the top for effects that failed to compile
@@ -4975,14 +4988,15 @@ void reshade::runtime::draw_technique_editor()
 			ImGui::SameLine(0.0f, _imgui_context->Style.ItemInnerSpacing.x);
 			ImGui::EndDisabled();
 
+			const std::string instance_name = effect_scope(effect);
 			ImGui::PushID(static_cast<int>(_technique_sorting.size() + effect_index));
 
 			ImGui::PushStyleColor(ImGuiCol_Text, COLOR_RED);
 			ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
 
 			{
-				char label[128] = "";
-				ImFormatString(label, IM_ARRAYSIZE(label), _("[%s] failed to compile"), effect.source_file.filename().u8string().c_str());
+				const char *label;
+				ImFormatStringToTempBuffer(&label, nullptr, _("[%s] failed to compile"), instance_name.c_str());
 
 				bool value = false;
 				ImGui::Checkbox(label, &value);
@@ -5014,6 +5028,16 @@ void reshade::runtime::draw_technique_editor()
 
 			if (ImGui::BeginPopup("##context"))
 			{
+				if (_aurora_feature == 3 && !effect.dup_id.empty())
+				{
+					// A failed clone may have no techniques, so offer the same action on its error row.
+					ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 18.0f * ImGui::GetFontSize() - button_size - _imgui_context->Style.ItemSpacing.x);
+					ImGui::TextUnformatted(instance_name.c_str());
+					ImGui::PopTextWrapPos();
+					draw_remove_clone_button(effect_index);
+					ImGui::Separator();
+				}
+
 				if (ImGui::Button(ICON_FK_FOLDER " " + _("Open folder in explorer"), ImVec2(18.0f * ImGui::GetFontSize(), 0)))
 					utils::open_explorer(effect.source_file);
 
@@ -5123,7 +5147,6 @@ void reshade::runtime::draw_technique_editor()
 
 	size_t hovered_technique_index = std::numeric_limits<size_t>::max();
 
-	size_t remove_effect_dup = std::numeric_limits<size_t>::max();
 	size_t make_effect_dup = std::numeric_limits<size_t>::max();
 	size_t remove_preset_section = std::numeric_limits<size_t>::max();
 	bool force_remove_section = false;
@@ -5245,7 +5268,6 @@ void reshade::runtime::draw_technique_editor()
 			ImGui::SetNextWindowSize(ImVec2(18.0f * ImGui::GetFontSize() + 2 * _imgui_context->Style.WindowPadding.x, 0));
 			if (ImGui::BeginPopupContextItem("##context"))
 			{
-				const auto button_size = ImGui::GetFontSize() * 3.0f;
 				ImGui::TextUnformatted(tech.name.c_str(), tech.name.c_str() + tech.name.size());
 				if (_aurora_feature == 3)
 				{
@@ -5267,16 +5289,9 @@ void reshade::runtime::draw_technique_editor()
 					}
 					if (make_effect_dup != std::numeric_limits<size_t>::max())
 						ImGui::CloseCurrentPopup();
-					if (!effect.dup_id.empty())
-					{
-						ImGui::SameLine(ImGui::GetContentRegionAvail().x - button_size + _imgui_context->Style.ItemSpacing.x);
-						if (ImGui::Button(ICON_FK_MINUS ICON_FK_COPY, ImVec2(button_size, 0)))
-						{
-							remove_effect_dup = tech.effect_index;
-							ImGui::CloseCurrentPopup();
-						}
-					}
 					ImGui::EndDisabled();
+					if (!effect.dup_id.empty())
+						draw_remove_clone_button(tech.effect_index);
 				}
 
 				// Check if maybe removable: no technique of the same effect is enabled, has a group or a shortcut key

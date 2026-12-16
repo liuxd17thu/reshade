@@ -239,6 +239,30 @@ int main(int argc, char **argv)
 				check_clones(directory / "clones-export.ini");
 				runtime->reload_effect_next_frame(nullptr);
 				check_clones(directory / "clones-reloaded.ini");
+
+				// Failed clones have no technique handles. Saving must keep their references
+				// so that repairing a macro can restore the intended technique and its group.
+				write_file(directory / "Parity.fx", "#if BROKEN_OPTION\n#error Invalid clone option\n#endif\n" + shader(false));
+				const fs::path broken = directory / "broken.ini";
+				write_file(broken, "Techniques=Main@Parity.fx,Main@Parity.fx+A,Main@Parity.fx+AB\n"
+					"TechniqueGroup2=Main@Parity.fx+AB\nKeyMain@Parity.fx+AB=113,0,0,0\n"
+					"[Parity.fx+A]\nPreprocessorDefinitions=BROKEN_OPTION=1\n"
+					"[Parity.fx+AB]\nPreprocessorDefinitions=BROKEN_OPTION=1\n");
+				runtime->set_current_preset_path(broken.u8string().c_str());
+				run_for(1200);
+				require(runtime->find_technique("Parity.fx", "Main") != 0 && runtime->find_technique("Parity.fx+AB", "Main") == 0, "Invalid clone fixture did not fail independently");
+				runtime->save_current_preset();
+				runtime->reload_effect_next_frame(nullptr);
+				run_for(1200);
+				runtime->set_preprocessor_definition_for_effect("Parity.fx+AB", "BROKEN_OPTION", "0");
+				run_for(1200);
+				const auto repaired = runtime->find_technique("Parity.fx+AB", "Main");
+				require(repaired != 0 && runtime->get_technique_state(repaired), "Failed clone was lost on save");
+				const fs::path repaired_file = directory / "repaired.ini";
+				runtime->export_current_preset(repaired_file.u8string().c_str());
+				const std::string repaired_text = read_file(repaired_file);
+				require(repaired_text.find("TechniqueGroup2=Main@Parity.fx+AB") != std::string::npos &&
+					repaired_text.find("KeyMain@Parity.fx+AB=113") != std::string::npos, "Failed clone lost its group or shortcut");
 			}
 			destroy(runtime);
 			require(read_file(config).find(scenario == 1 ? "PostSaveCommandEnabled=1" : "PostSaveCommandEnabled=0") != std::string::npos, "Screenshot command default/persistence is incorrect");

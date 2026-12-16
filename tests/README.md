@@ -64,5 +64,15 @@ from A. With automatic saving disabled, an internal reload must keep the
 deletion in memory. Undo should restore A from disk. After saving, a full
 reload should restore only the saved instances.
 
+The test also loads two clones that fail preprocessing, saves, reloads and
+repairs one via the macro API. Its enabled state, group and shortcut must survive.
+
+For the deletion check, load the generated `broken.ini` with `Parity.fx`.
+Right-click the red `Parity.fx+A` row and use the same minus/copy button as on
+a working clone. Save and reload. Check that only `+A` disappeared, `+AB`
+still has its error and shortcut, and the base still renders. Delete `+AB`
+and check that the last error clears. The base error menu must never offer
+clone deletion.
+
 This exercises the D3D11 runtime and public API; it does not replace game tests
 for other graphics APIs or interactive checks of overlay rendering.

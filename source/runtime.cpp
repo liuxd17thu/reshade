@@ -1817,11 +1817,12 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 	{
 		const technique &tech = _techniques[technique_index];
 
-		if (tech.annotation_as_uint("nosave"))
+		const effect &instance = _effects[tech.effect_index];
+		if (tech.annotation_as_uint("nosave") || (!instance.compiled && !instance.dup_id.empty()))
 			continue;
 
-		const std::string effect_name = _effects[tech.effect_index].source_file.filename().u8string()
-			+ build_postfix(_effects[tech.effect_index], _aurora_feature == 3 ? 3 : 0);
+		const std::string effect_name = instance.source_file.filename().u8string()
+			+ build_postfix(instance, _aurora_feature == 3 ? 3 : 0);
 		const std::string unique_name = tech.name + '@' + effect_name;
 
 		if (tech.enabled)
@@ -1841,7 +1842,37 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 			aurora_technique_groups[tech.group_id - 1].push_back(unique_name);
 	}
 
-	if (preset.has({}, "TechniqueSorting") || !std::equal(technique_list.cbegin(), technique_list.cend(), sorted_technique_list.cbegin())
+	// Failed clones can have no techniques to serialize. Keep their original references
+	// until explicitly removed, so deleting one failed instance does not discard the others.
+	if (_aurora_feature == 3 && !_last_reload_successful)
+	{
+		std::set<std::string> failed_clones;
+		for (const effect &instance : _effects)
+			if (!instance.compiled && !instance.dup_id.empty())
+				failed_clones.insert(effect_scope(instance));
+
+		const auto preserve_failed_clones = [&](const std::string &key, std::vector<std::string> &entries) {
+			std::vector<std::string> saved;
+			if (failed_clones.empty())
+				return;
+			preset.get({}, key, saved);
+			if (key == "TechniqueSorting" && saved.empty())
+				preset.get({}, "Techniques", saved);
+
+			for (size_t i = 0; i < saved.size(); ++i)
+			{
+				const size_t at = saved[i].find('@');
+				if (at != std::string::npos && failed_clones.count(saved[i].substr(at + 1)) != 0)
+					entries.insert(entries.begin() + std::min(i, entries.size()), std::move(saved[i]));
+			}
+		};
+		preserve_failed_clones("Techniques", technique_list);
+		preserve_failed_clones("TechniqueSorting", sorted_technique_list);
+		for (size_t i = 0; i < aurora_technique_groups.size(); ++i)
+			preserve_failed_clones("TechniqueGroup" + std::to_string(i + 1), aurora_technique_groups[i]);
+	}
+
+	if (preset.has({}, "TechniqueSorting") || technique_list != sorted_technique_list
 		|| _aurora_feature == 3 && check_preset_feature(3))
 		preset.set({}, "TechniqueSorting", std::move(sorted_technique_list));
 
@@ -3752,9 +3783,20 @@ void reshade::runtime::remove_effect_clone(size_t effect_index)
 #endif
 
 	// Other effects (including texture owners) keep their indices until a full reload.
+	const bool failed = !_effects[effect_index].compiled;
 	_effects[effect_index] = {};
 	_effects[effect_index].vacant = true;
 	++_vacant_effect_count;
+
+	if (failed)
+	{
+		// Clear the warning only if no other effect or texture failed to load.
+		_last_reload_successful = std::none_of(_effects.begin(), _effects.end(),
+			[](const effect &item) { return !item.vacant && !item.skipped && !item.compiled; }) &&
+			std::none_of(_textures.begin(), _textures.end(), [](const texture &tex) {
+				return tex.resource != 0 && !tex.loaded && tex.semantic.empty() && !tex.annotation_as_string("source").empty();
+			});
+	}
 }
 
 void reshade::runtime::load_textures(size_t effect_index)
