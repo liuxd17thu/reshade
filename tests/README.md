@@ -47,6 +47,9 @@ uniform / technique shortcuts, automatic saving enabled and disabled, explicit
 API saves, clone restoration, flair switching, technique group preservation,
 single-effect reloads, orphan binding cleanup without opening the overlay,
 instance-specific clone macros, and screenshot command configuration persistence.
+With `UIBindSupport` both on and off, the reload shortcut must discard cached
+edits, including pending auto-save writes. Internal reloads must preserve
+unsaved edits in manual mode.
 
 ## GShade 3 clone lifecycle
 

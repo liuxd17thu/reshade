@@ -858,7 +858,7 @@ void reshade::runtime::on_present()
 			}
 
 			if (_input->is_key_pressed(_reload_key_data, _force_shortcut_modifiers))
-				reload_effects();
+				reload_effects(false, preset_source::disk);
 
 			if (const bool reversed = _input->is_key_pressed(_prev_preset_key_data, _force_shortcut_modifiers);
 				reversed || _input->is_key_pressed(_next_preset_key_data, _force_shortcut_modifiers))
@@ -4399,10 +4399,14 @@ bool reshade::runtime::reload_effect(size_t effect_index)
 
 	return load_effect(source_file, ini_file::load_cache(_current_preset_path), effect_index, 0, true, true);
 }
-void reshade::runtime::reload_effects(bool force_load_all)
+void reshade::runtime::reload_effects(bool force_load_all, preset_source source)
 {
 	// Clear out any previous effects
 	destroy_effects();
+
+	// Only discard pending edits on explicit reload, after workers have released the cached preset.
+	if (source == preset_source::disk)
+		ini_file::clear_cache(_current_preset_path);
 
 #if RESHADE_ADDON
 	// Call event after destroying previous effects, so add-ons get a chance to release any handles they hold to variables and techniques

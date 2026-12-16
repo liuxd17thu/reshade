@@ -2487,9 +2487,7 @@ void reshade::runtime::draw_gui_home()
 
 			if (!_no_effect_cache && (_imgui_context->IO.KeyCtrl || _imgui_context->IO.KeyShift))
 				clear_effect_cache();
-			if (_ui_bind_support)
-				ini_file::clear_cache(_current_preset_path);
-			reload_effects();
+			reload_effects(false, preset_source::disk);
 		}
 
 		ImGui::SetItemTooltip(_("Reload all effects (can hold 'Ctrl' while clicking to clear the effect cache before loading)."));

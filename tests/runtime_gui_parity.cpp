@@ -88,10 +88,22 @@ int main(int argc, char **argv)
 		ComPtr<IDXGISwapChain> swapchain;
 		require(SUCCEEDED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &swapchain, &device, nullptr, &context)), "Could not create WARP device");
 
-		for (int scenario = 0; scenario != 4; ++scenario)
+		const struct
 		{
-			const bool auto_save = scenario != 0;
-			const int feature = scenario < 2 ? 1 : scenario + 1;
+			int feature;
+			bool auto_save;
+			bool ui_bind;
+		} scenarios[] = {
+			{ 1, false, true },
+			{ 1, true,  true },
+			{ 3, true,  true },
+			{ 4, true,  true },
+			{ 1, false, false },
+			{ 1, true,  false },
+		};
+		for (size_t scenario = 0; scenario != std::size(scenarios); ++scenario)
+		{
+			const auto [feature, auto_save, ui_bind] = scenarios[scenario];
 			const fs::path directory = root / std::to_string(scenario);
 			fs::create_directory(directory);
 			const fs::path preset = directory / "preset.ini";
@@ -108,8 +120,9 @@ int main(int argc, char **argv)
 			write_file(config,
 				"[GENERAL]\nAuroraAutoFeature=" + std::to_string(feature == 1) + "\nEffectSearchPaths=" + directory.u8string() + "\nPresetPath=" + preset.u8string() +
 				"\nIntermediateCachePath=" + directory.u8string() + "\nNoEffectCache=1\nEffectTimeDelay=250\nAuroraFeature=" + std::to_string(feature) +
+				"\nUIBindSupport=" + (ui_bind ? "1" : "0") +
 				"\n[OVERLAY]\nTutorialProgress=4\nShowFPS=0\nAutoSavePreset=" + (auto_save ? "1" : "0") +
-				"\n[INPUT]\nKeyEffects=117,0,0,0\nKeyNextFlair=120,0,0,0\n" +
+				"\n[INPUT]\nKeyEffects=117,0,0,0\nKeyNextFlair=120,0,0,0\nKeyReload=121,0,0,0\n" +
 				(scenario == 1 ? "" : "[SCREENSHOT]\nPostSaveCommandEnabled=0\n"));
 
 			effect_runtime *runtime = nullptr;
@@ -142,6 +155,27 @@ int main(int argc, char **argv)
 			int mode = 0;
 			runtime->get_uniform_value_int(runtime->find_uniform_variable("Parity.fx", "Mode"), &mode, 1);
 			require(mode == 1, "ui_bind preset value did not load");
+			if (feature == 1)
+			{
+				// Internal reloads preserve edits. An explicit reload discards even pending auto-save writes.
+				runtime->set_uniform_value_float(gain, 0.625f);
+				runtime->save_current_preset();
+				if (!auto_save)
+				{
+					runtime->reload_effect_next_frame(nullptr);
+					run_for(1500);
+					gain = runtime->find_uniform_variable("Parity.fx", "Gain");
+					require(gain != 0, "Internal reload failed");
+					runtime->get_uniform_value_float(gain, &value, 1);
+					require(value == 0.625f, "Internal reload discarded the cached preset");
+				}
+				key(VK_F10);
+				run_for(1500);
+				gain = runtime->find_uniform_variable("Parity.fx", "Gain");
+				require(gain != 0, "Manual reload failed");
+				runtime->get_uniform_value_float(gain, &value, 1);
+				require(value == 0.25f && read_file(preset) == original_preset, "Manual reload did not discard the cached preset");
+			}
 			key(VK_F6);
 			require(!runtime->get_effects_state(), "Effects shortcut did not disable effects");
 			key(VK_F6);
@@ -206,7 +240,8 @@ int main(int argc, char **argv)
 				const size_t start = saved_preset.find(section);
 				return start != std::string::npos && saved_preset.find(text, start) < saved_preset.find('[', start + 1);
 			};
-			require(!section_contains("[Parity.fx]", "EXTRA="), "The base effect retained an orphan macro");
+			if (ui_bind)
+				require(!section_contains("[Parity.fx]", "EXTRA="), "The base effect retained an orphan macro");
 			require(read_file(exported).find("TechniqueGroup1=Main@Parity.fx") != std::string::npos, "Technique group was lost");
 			if (feature == 1)
 			{
@@ -338,7 +373,7 @@ int main(int argc, char **argv)
 			}
 			destroy(runtime);
 			require(read_file(config).find(scenario == 1 ? "PostSaveCommandEnabled=1" : "PostSaveCommandEnabled=0") != std::string::npos, "Screenshot command default/persistence is incorrect");
-			std::cout << "PASS feature=" << feature << " auto_save=" << auto_save << '\n';
+			std::cout << "PASS feature=" << feature << " auto_save=" << auto_save << " ui_bind=" << ui_bind << '\n';
 		}
 		DestroyWindow(window);
 		// Keep the module loaded until process exit, after all COM wrappers are released.

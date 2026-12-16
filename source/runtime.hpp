@@ -211,7 +211,8 @@ namespace reshade
 
 		void load_effects(bool force_load_all = false);
 		bool reload_effect(size_t effect_index);
-		void reload_effects(bool force_load_all = false);
+		enum class preset_source { cache, disk };
+		void reload_effects(bool force_load_all = false, preset_source source = preset_source::cache);
 		void destroy_effects();
 
 		bool load_effect_cache(const std::string &id, const std::string &type, std::string &data) const;
