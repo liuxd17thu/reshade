@@ -106,7 +106,7 @@ int main(int argc, char **argv)
 				(feature == 4 ? "[Parity.fx|Night]\nGain=0.5\nFlag=0\n" : ""));
 			const std::string original_preset = read_file(preset);
 			write_file(config,
-				"[GENERAL]\nEffectSearchPaths=" + directory.u8string() + "\nPresetPath=" + preset.u8string() +
+				"[GENERAL]\nAuroraAutoFeature=" + std::to_string(feature == 1) + "\nEffectSearchPaths=" + directory.u8string() + "\nPresetPath=" + preset.u8string() +
 				"\nIntermediateCachePath=" + directory.u8string() + "\nNoEffectCache=1\nEffectTimeDelay=250\nAuroraFeature=" + std::to_string(feature) +
 				"\n[OVERLAY]\nTutorialProgress=4\nShowFPS=0\nAutoSavePreset=" + (auto_save ? "1" : "0") +
 				"\n[INPUT]\nKeyEffects=117,0,0,0\nKeyNextFlair=120,0,0,0\n" +
@@ -208,6 +208,78 @@ int main(int argc, char **argv)
 			};
 			require(!section_contains("[Parity.fx]", "EXTRA="), "The base effect retained an orphan macro");
 			require(read_file(exported).find("TechniqueGroup1=Main@Parity.fx") != std::string::npos, "Technique group was lost");
+			if (feature == 1)
+			{
+				// Start in standard mode. Only the sections identify this as a GS3 preset.
+				const fs::path sections = directory / "sections.ini";
+				write_file(sections, "Techniques=Main@Parity.fx\n[Parity.fx+empty]\n[Parity.fx+stored]\nGain=0.625\n"
+					"[Parity.fx+]\n[Parity.fx+bad.id]\n[Parity.fx+bad|Night]\n");
+				runtime->set_current_preset_path(sections.u8string().c_str());
+				const auto check_sections = [&]() {
+					run_for(1000);
+					const auto empty = runtime->find_technique("Parity.fx+empty", "Main");
+					const auto stored = runtime->find_uniform_variable("Parity.fx+stored", "Gain");
+					require(empty != 0 && !runtime->get_technique_state(empty) && stored != 0, "Section-only clone missing or enabled");
+					runtime->get_uniform_value_float(stored, &value, 1);
+					require(value == 0.625f, "Disabled clone lost its section value");
+					unsigned int count = 0;
+					runtime->enumerate_techniques(nullptr, [&](effect_runtime *, reshade::api::effect_technique) { ++count; });
+					require(count == 3, "Invalid section produced a clone");
+				};
+				check_sections();
+				runtime->reload_effect_next_frame(nullptr);
+				check_sections();
+				const fs::path snapshot = directory / "sections-export.ini";
+				runtime->export_current_preset(snapshot.u8string().c_str());
+				const std::string contents = read_file(snapshot);
+				require(contents.find("[Parity.fx+empty]") != std::string::npos && contents.find("Gain=0.625") != std::string::npos,
+					"Export lost a disabled clone or its settings");
+
+				// A clone can occur in any subset of the three sources, including just one list.
+				const fs::path mixed = directory / "mixed.ini";
+				write_file(mixed, "Techniques=Main@Parity.fx,Main@Parity.fx+enabled,Main@Parity.fx+both\n"
+					"TechniqueSorting=Main@Parity.fx+ordered,Main@Parity.fx+both,Main@Parity.fx+ordered\n"
+					"[Parity.fx+both]\n[Parity.fx+only]\n");
+				runtime->set_current_preset_path(mixed.u8string().c_str());
+				run_for(1000);
+				unsigned int count = 0;
+				runtime->enumerate_techniques(nullptr, [&](effect_runtime *, reshade::api::effect_technique) { ++count; });
+				require(count == 5 && runtime->find_technique("Parity.fx+stored", "Main") == 0, "Clone union or preset isolation failed");
+				for (const char *id : { "enabled", "ordered", "both", "only" })
+				{
+					const auto item = runtime->find_technique((std::string("Parity.fx+") + id).c_str(), "Main");
+					require(item != 0 && runtime->get_technique_state(item) == (std::string(id) == "enabled" || std::string(id) == "both"),
+						"Clone activation must follow Techniques");
+				}
+				const fs::path migrated = directory / "mixed-export.ini";
+				runtime->export_current_preset(migrated.u8string().c_str());
+				const std::string result = read_file(migrated);
+				require(result.find("[Parity.fx+ordered]") != std::string::npos && result.find("[Parity.fx+enabled]") != std::string::npos &&
+					result.find("Parity.fx+empty") == std::string::npos, "Export failed to migrate the current clone set");
+
+				const fs::path plain = directory / "plain.ini";
+				write_file(plain, "Techniques=Main@Parity.fx\n");
+				runtime->set_current_preset_path(plain.u8string().c_str());
+				run_for(1000);
+				count = 0;
+				runtime->enumerate_techniques(nullptr, [&](effect_runtime *, reshade::api::effect_technique) { ++count; });
+				require(count == 1 && runtime->find_technique("Parity.fx", "Main") != 0, "Clones leaked into a standard preset");
+
+				if (scenario == 1)
+				{
+					write_file(directory / "Parity.fx", shader(false) +
+						"technique Tail { pass { VertexShader = VS; PixelShader = PS; } }\n");
+					runtime->reload_effect_next_frame(nullptr);
+					run_for(1000);
+					const auto tail = runtime->find_technique("Parity.fx", "Tail");
+					require(tail != 0 && !runtime->get_technique_state(tail), "Missing disabled sorting suffix");
+					const fs::path prefix = directory / "prefix.ini";
+					runtime->export_current_preset(prefix.u8string().c_str());
+					const std::string text = read_file(prefix);
+					require(text.find("Techniques=Main@Parity.fx") != std::string::npos && text.find("TechniqueSorting=") == std::string::npos,
+						"A matching prefix should not require an explicit sorting list");
+				}
+			}
 			if (feature == 3)
 			{
 				// Restore a new clone from an idle runtime and again while finalizing a full reload.

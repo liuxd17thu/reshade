@@ -73,7 +73,7 @@ namespace reshade
 				_modified_at = std::filesystem::file_time_type::clock::now();
 			}
 		}
-		bool get_section_names(std::vector<std::string> &data)
+		bool get_section_names(std::vector<std::string> &data) const
 		{
 			data.clear();
 			for (auto &sect : _sections)

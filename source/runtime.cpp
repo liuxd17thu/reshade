@@ -1402,49 +1402,70 @@ void reshade::runtime::load_current_preset()
 	_flairs.clear(); _flairs.push_back(":");
 	_flairs.insert(_flairs.end(), std::make_move_iterator(tmp_flair.begin()), std::make_move_iterator(tmp_flair.end()));
 
-	auto preset_classify = [&]() -> int {
-		// gshade 4 check
-		if (_flairs.size() > 1)
-			return 4;
-		// gshade 3 check
-		std::vector<std::string> &check_tech_list = sorted_technique_list.empty() ? technique_list : sorted_technique_list;
-		auto tech_it = std::find_if(check_tech_list.begin(), check_tech_list.end(), [](const std::string &it) {
-			auto p = it.rfind('+'), a = it.find('@');
-			return p != std::string::npos && a != std::string::npos && p > a && p + 1 < it.size() && it.substr(p + 1).find('.') == std::string::npos;
-		});
-		if (tech_it != check_tech_list.end())
-			return 3;
-		return 1;
-		}();
-
-	if (_aurora_auto_feature)
-		_aurora_feature = preset_classify;
-	else if (preset_classify != 1 && _aurora_feature != preset_classify)
-		_auto_save_preset = false;
-
 	const bool from_update_effects = (_reload_remaining_effects == 0);
-	if (_aurora_feature == 3)
+	const bool check_reloads = !from_update_effects && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time);
+
+	// Only reconcile instances once per switch, not on each frame of a transition.
+	if (from_update_effects || check_reloads)
 	{
-		auto &check_tech_list = sorted_technique_list.empty() ? technique_list : sorted_technique_list;
-		for (auto &tech : check_tech_list)
+		std::set<std::string> clone_scopes;
+		const auto collect_clone = [&clone_scopes](std::string_view scope) {
+			// A '+' in the file name is legal. A flair suffix or an empty ID is not a clone.
+			const size_t plus = scope.rfind('+');
+			if (plus == std::string_view::npos || plus + 1 == scope.size() ||
+				scope.find('.', plus) != std::string_view::npos || scope.find('|') != std::string_view::npos)
+				return;
+
+			const size_t dot = scope.rfind('.', plus);
+			if (dot == std::string_view::npos)
+				return;
+			const std::string_view extension = scope.substr(dot, plus - dot);
+			if (extension == ".fx" || extension == ".addonfx")
+				clone_scopes.emplace(scope);
+		};
+
+		// GShade 3 uses sections, including empty ones. Older AuroraShade presets
+		// may only reference a clone in one of the two technique lists.
+		std::vector<std::string> sections;
+		preset.get_section_names(sections);
+		for (const std::string &section : sections)
+			collect_clone(section);
+		for (const auto *list : { &technique_list, &sorted_technique_list })
+			for (const std::string_view name : *list)
+				if (const size_t at = name.find('@'); at != std::string_view::npos)
+					collect_clone(name.substr(at + 1));
+
+		const int preset_feature = _flairs.size() > 1 ? 4 : (clone_scopes.empty() ? 1 : 3);
+		if (_aurora_auto_feature)
+			_aurora_feature = preset_feature;
+		else if (preset_feature != 1 && _aurora_feature != preset_feature)
+			_auto_save_preset = false;
+
+		// Rebuild if the previous preset had extra clones. Removing them via the
+		// editor path would modify the new preset and its shortcuts.
+		for (const effect &instance : _effects)
+			if (!instance.vacant && !instance.dup_id.empty() &&
+				(_aurora_feature != 3 || clone_scopes.erase(effect_scope(instance)) == 0))
+			{
+				reload_effects();
+				return;
+			}
+
+		if (_aurora_feature == 3)
 		{
-			// "+" may exist in file name part, e.g. "abc+d_.fx+alter" "abc+d_.fx"
-			// so check if '.'(from ".fx") exists in the potential "dup id"
-			auto p = tech.rfind('+'), a = tech.find('@');
-			if (p == std::string::npos || a == std::string::npos || p <= a || p + 1 >= tech.size() || tech.substr(p + 1).find('.') != std::string::npos)
-				continue;
-			const std::string dup_id = tech.substr(p + 1);
-			const std::string effect_file = tech.substr(a + 1, p - a - 1);
-			const auto base = std::find_if(_effects.cbegin(), _effects.cend(),
-				[&effect_file](const effect &item) {
-					return !item.vacant && item.dup_id.empty() && item.source_file.filename().u8string() == effect_file;
-				});
-			if (base != _effects.cend())
-				create_effect_clone(*base, dup_id, preset);
+			for (const std::string &scope : clone_scopes)
+			{
+				const size_t plus = scope.rfind('+');
+				const std::string effect_file = scope.substr(0, plus);
+				const auto base = std::find_if(_effects.cbegin(), _effects.cend(),
+					[&effect_file](const effect &item) {
+						return !item.vacant && item.dup_id.empty() && item.source_file.filename().u8string() == effect_file;
+					});
+				if (base != _effects.cend())
+					create_effect_clone(*base, scope.substr(plus + 1), preset);
+			}
 		}
 	}
-
-	const bool check_reloads = !from_update_effects && (!_is_in_preset_transition || _last_preset_switching_time == _last_present_time);
 
 	const auto has_external_macro = [&](const std::string &macro_name) -> bool {
 		if (const auto preset_it = preset_preprocessor_definitions.find({});
@@ -1811,6 +1832,27 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 		preset.set({}, "Flairs", save_flair);
 		if (!_current_flair.empty())
 			preset.set({}, "CurrentFlair", _current_flair == ":" ? u8"\u2014" : _current_flair);
+	}
+
+	// Even disabled and failed clones need a section. Export their stored values
+	// too, since they may have no active techniques to populate 'effect_list'.
+	if (_aurora_feature == 3)
+	{
+		ini_file *const current = ini_file::find_cache(_current_preset_path);
+		for (const effect &instance : _effects)
+		{
+			if (instance.vacant || instance.dup_id.empty())
+				continue;
+
+			const std::string scope = effect_scope(instance);
+			preset.ensure_section(scope);
+			if (current != nullptr && current != &preset)
+			{
+				std::unordered_map<std::string, std::vector<std::string>> values;
+				if (current->get(scope, values))
+					preset.set(scope, values);
+			}
+		}
 	}
 
 	// Create the section before filtering so earlier techniques of the same effect also keep their order.
@@ -4639,7 +4681,10 @@ void reshade::runtime::update_effects()
 			prune_uniform_bindings(effect);
 
 		// Finished loading effects, so apply preset to figure out which ones need compiling
+		const unsigned int reload_count = _reload_count;
 		load_current_preset();
+		if (_reload_count != reload_count)
+			return; // A preset switch during loading started a new batch of workers.
 
 #if RESHADE_ADDON
 		invoke_addon_event<addon_event::reshade_set_current_preset_path>(this, _current_preset_path.u8string().c_str());

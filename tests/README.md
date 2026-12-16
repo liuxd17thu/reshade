@@ -50,6 +50,14 @@ instance-specific clone macros, and screenshot command configuration persistence
 
 ## GShade 3 clone lifecycle
 
+With auto detection enabled, the WARP test switches from a standard preset
+to a GS3 preset whose disabled clones appear only as sections. It checks an
+empty section and a stored value after reload and export. A mixed fixture
+combines sections, `Techniques` and `TechniqueSorting`. Each clone must appear
+once, even if listed repeatedly. Only `Techniques` selects active entries.
+Export must add sections for list-only clones. Switching to a subset or a
+standard preset must drop any previous instances missing from the new preset.
+
 The WARP test loads two clones with distinct values and a repeated sorting
 entry, then repeats the checks after a full reload. Each instance must appear
 exactly once with its own settings. After reloading just the base effect, the
