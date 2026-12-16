@@ -4839,7 +4839,8 @@ void reshade::runtime::draw_variable_editor()
 								modified_definition = effect_definitions.end() - 1;
 							}
 						}
-						_preset_is_modified = true;
+						if (!_auto_save_preset)
+							_preset_is_modified = true;
 					}
 					if (ui_bind_managed)
 						ImGui::EndDisabled();
@@ -4896,6 +4897,8 @@ void reshade::runtime::draw_variable_editor()
 
 		if (force_reload_effect)
 		{
+			if (!_auto_save_preset)
+				_preset_is_modified = true;
 			save_current_preset();
 
 			if (is_loading())

@@ -4379,7 +4379,8 @@ bool reshade::runtime::reload_effect(size_t effect_index)
 
 #if RESHADE_GUI
 	_show_splash = false; // Hide splash bar when reloading a single effect file
-	_uniform_binding_updated = std::numeric_limits<size_t>::max();
+	if (_uniform_binding_updated == effect_index)
+		_uniform_binding_updated = std::numeric_limits<size_t>::max();
 #endif
 
 	// Make sure no effect resources are currently in use
@@ -4622,14 +4623,18 @@ void reshade::runtime::update_effects()
 		_reload_remaining_effects = 0;
 
 		// Sort list so that all default permutations are reloaded first (since that resets the entire effect), before other permutations
-		std::sort(_reload_required_effects.begin(), _reload_required_effects.end(),
+		auto pending = std::move(_reload_required_effects);
+		_reload_required_effects.clear();
+		std::sort(pending.begin(), pending.end(),
 			[](const std::pair<size_t, size_t> &lhs, const std::pair<size_t, size_t> &rhs) {
 				return lhs.second < rhs.second || (lhs.second == rhs.second && lhs.first < rhs.first);
 			});
 
-		for (size_t i = 0; i < _reload_required_effects.size(); ++i)
+		pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+
+		for (const auto &request : pending)
 		{
-			const auto [effect_index, permutation_index] = _reload_required_effects[i];
+			const auto [effect_index, permutation_index] = request;
 
 			if (effect_index >= _effects.size())
 			{
@@ -4662,11 +4667,9 @@ void reshade::runtime::update_effects()
 
 			// Force immediate effect initialization of this permutation after reloading
 			// This can cause attempts to create an effect that failed to compile, so need to handle that case in 'create_effect' below
-			if (std::find(_reload_create_queue.cbegin(), _reload_create_queue.cend(), _reload_required_effects[i]) == _reload_create_queue.cend())
-				_reload_create_queue.push_back(_reload_required_effects[i]);
+			if (std::find(_reload_create_queue.cbegin(), _reload_create_queue.cend(), request) == _reload_create_queue.cend())
+				_reload_create_queue.push_back(request);
 		}
-
-		_reload_required_effects.clear();
 	}
 
 	if (_reload_remaining_effects == 0)
