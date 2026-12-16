@@ -5617,16 +5617,10 @@ void reshade::runtime::draw_technique_editor()
 				}
 			}
 
-		// Save the cleared state before loading the preset re-enables techniques with an "enabled" annotation.
-		// This also removes disabled techniques and cleared groups from the preset before they can be restored.
+		// Save the cleared technique state before applying the defaults for this instance.
 		save_current_preset();
-
-		// Reset the effect to the defaults from the effect file
-		_preset_preprocessor_definitions[raw_effect_name].clear();
+		_preset_preprocessor_definitions.erase(raw_effect_name);
 		_effects[remove_preset_section].definition_bindings.clear();
-		load_current_preset();
-
-		// Recompile so the effect uses the default preprocessor definitions again
 		if (!is_loading())
 			reload_effect(remove_preset_section);
 
