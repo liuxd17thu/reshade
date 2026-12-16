@@ -46,7 +46,7 @@ Coverage includes initial loading delay, preset and `ui_bind` values, effect /
 uniform / technique shortcuts, automatic saving enabled and disabled, explicit
 API saves, clone restoration, flair switching, technique group preservation,
 single-effect reloads, orphan binding cleanup without opening the overlay,
-shared clone macros, and screenshot command configuration persistence.
+instance-specific clone macros, and screenshot command configuration persistence.
 
 This exercises the D3D11 runtime and public API; it does not replace game tests
 for other graphics APIs or interactive checks of overlay rendering.

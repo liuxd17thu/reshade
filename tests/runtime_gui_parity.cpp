@@ -182,11 +182,12 @@ int main(int argc, char **argv)
 			require(runtime->find_uniform_variable("Parity.fx", "Gain") != 0 && runtime->find_uniform_variable("Parity.fx", "Extra") == 0, "Single-effect reload failed");
 			const fs::path exported = directory / "exported.ini";
 			runtime->export_current_preset(exported.u8string().c_str());
-			// An untouched clone still uses EXTRA, so it must remain in the shared base section.
-			if (feature != 3)
-				require(read_file(exported).find("EXTRA=") == std::string::npos, "Orphan ui_bind macro was retained without opening the overlay");
-			else
-				require(read_file(exported).find("EXTRA=2") != std::string::npos, "A macro still used by an untouched clone was removed");
+			const std::string saved_preset = read_file(exported);
+			const auto section_contains = [&](const std::string &section, const std::string &text) {
+				const size_t start = saved_preset.find(section);
+				return start != std::string::npos && saved_preset.find(text, start) < saved_preset.find('[', start + 1);
+			};
+			require(!section_contains("[Parity.fx]", "EXTRA="), "The base effect retained an orphan macro");
 			require(read_file(exported).find("TechniqueGroup1=Main@Parity.fx") != std::string::npos, "Technique group was lost");
 			destroy(runtime);
 			require(read_file(config).find(scenario == 1 ? "PostSaveCommandEnabled=1" : "PostSaveCommandEnabled=0") != std::string::npos, "Screenshot command default/persistence is incorrect");
