@@ -1813,6 +1813,21 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 			preset.set({}, "CurrentFlair", _current_flair == ":" ? u8"\u2014" : _current_flair);
 	}
 
+	// Create the section before filtering so earlier techniques of the same effect also keep their order.
+	for (size_t technique_index : _technique_sorting)
+	{
+		const technique &tech = _techniques[technique_index];
+		if (!tech.enabled && tech.toggle_key_data[0] == 0 && (tech.group_id == 0 || tech.group_id > 8))
+			continue;
+		const effect &effect = _effects[tech.effect_index];
+		if (tech.annotation_as_uint("nosave") || (!effect.compiled && !effect.dup_id.empty()))
+			continue;
+		if (effect_list.insert(tech.effect_index).second)
+		{
+			preset.ensure_section(effect.source_file.filename().u8string() + build_postfix(effect, _aurora_feature == 3 ? 3 : 0));
+		}
+	}
+
 	for (size_t technique_index : _technique_sorting)
 	{
 		const technique &tech = _techniques[technique_index];
@@ -1827,11 +1842,8 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 
 		if (tech.enabled)
 			technique_list.push_back(unique_name);
-		if (tech.enabled || tech.toggle_key_data[0] != 0 || (tech.group_id > 0 && tech.group_id <= 8))
-			effect_list.insert(tech.effect_index);
 
-		// Keep track of only concerned
-		if (!_simplified_sorting || tech.enabled || tech.toggle_key_data[0] != 0 || (tech.group_id > 0 && tech.group_id <= 8) || preset.has(effect_name))
+		if (!_simplified_sorting || preset.has(effect_name))
 			sorted_technique_list.push_back(unique_name);
 
 		if (tech.toggle_key_data[0] != 0)
@@ -1872,7 +1884,8 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 			preserve_failed_clones("TechniqueGroup" + std::to_string(i + 1), aurora_technique_groups[i]);
 	}
 
-	if (preset.has({}, "TechniqueSorting") || technique_list != sorted_technique_list
+	if (preset.has({}, "TechniqueSorting") || technique_list.size() > sorted_technique_list.size()
+		|| !std::equal(technique_list.cbegin(), technique_list.cend(), sorted_technique_list.cbegin())
 		|| _aurora_feature == 3 && check_preset_feature(3))
 		preset.set({}, "TechniqueSorting", std::move(sorted_technique_list));
 
@@ -2046,7 +2059,8 @@ void reshade::runtime::aurora4_clean_preset(ini_file &preset)
 			preset.remove_section(record_flair);
 	}
 
-	if (preset.has({}, "TechniqueSorting") && std::equal(technique_list.cbegin(), technique_list.cend(), sorted_technique_list.cbegin()))
+	if (preset.has({}, "TechniqueSorting") && technique_list.size() <= sorted_technique_list.size()
+		&& std::equal(technique_list.cbegin(), technique_list.cend(), sorted_technique_list.cbegin()))
 		preset.remove_key({}, "TechniqueSorting");
 
 	preset.set({}, "Techniques", std::move(technique_list));
