@@ -831,6 +831,7 @@ void reshade::runtime::on_present()
 								break;
 							}
 
+							save_uniform_edit(variable, true);
 							if (_auto_save_preset)
 								save_current_preset();
 							else
@@ -1179,6 +1180,12 @@ void reshade::runtime::save_config() const
 #endif
 }
 
+// GShade 3 stores definitions and uniform shortcuts per instance. GShade 4 flairs share the base scope.
+std::string reshade::runtime::effect_scope(const effect &effect) const
+{
+	return effect.source_file.filename().u8string() + build_postfix(effect, 3);
+}
+
 std::string reshade::runtime::build_postfix(const effect & effect, int feature) const
 {
 	std::string ret = "";
@@ -1217,6 +1224,125 @@ bool reshade::runtime::check_preset_feature(int feature) const
 		ret = false;
 	}
 	return ret;
+}
+
+std::string reshade::runtime::default_binding_value(const uniform &variable)
+{
+	switch (variable.type.base)
+	{
+	case reshadefx::type::t_bool:
+		return variable.initializer_value.as_uint[0] ? "1" : "0";
+	case reshadefx::type::t_int:
+		return std::to_string(variable.initializer_value.as_int[0]);
+	case reshadefx::type::t_uint:
+		return std::to_string(variable.initializer_value.as_uint[0]);
+	case reshadefx::type::t_float:
+		return std::to_string(variable.initializer_value.as_float[0]);
+	default:
+		return {};
+	}
+}
+bool reshade::runtime::parse_binding_bool(const char *value)
+{
+	if (value == nullptr)
+		return false;
+	return std::strtol(value, nullptr, 10) != 0 ||
+		std::strcmp(value, "true") == 0 || std::strcmp(value, "True") == 0 || std::strcmp(value, "TRUE") == 0;
+}
+
+void reshade::runtime::save_uniform_edit(uniform &variable, bool from_shortcut)
+{
+	if (variable.special != special_uniform::none || variable.annotation_as_uint("nosave"))
+		return;
+
+	effect &effect = _effects[variable.effect_index];
+	if (_aurora_feature == 4 && _current_flair != ":")
+		effect.flair_touched = true;
+
+	// All other callers serialize the full preset after the edit or batch of resets.
+	ini_file *const shortcut_preset = from_shortcut && !_auto_save_preset ? &ini_file::load_cache(_current_preset_path) : nullptr;
+	if (shortcut_preset != nullptr)
+		write_uniform_to_preset(*shortcut_preset, effect, variable);
+
+	const std::string definition(variable.annotation_as_string("ui_bind"));
+	if (!_ui_bind_support || definition.empty())
+		return;
+
+	reshadefx::constant value;
+	std::string text;
+	switch (variable.type.base)
+	{
+	case reshadefx::type::t_bool:
+		get_uniform_value(variable, value.as_uint);
+		text = value.as_uint[0] ? "1" : "0";
+		break;
+	case reshadefx::type::t_int:
+		get_uniform_value(variable, value.as_int);
+		text = std::to_string(value.as_int[0]);
+		break;
+	case reshadefx::type::t_uint:
+		get_uniform_value(variable, value.as_uint);
+		text = std::to_string(value.as_uint[0]);
+		break;
+	case reshadefx::type::t_float:
+		get_uniform_value(variable, value.as_float);
+		text = std::to_string(value.as_float[0]);
+		break;
+	default:
+		return;
+	}
+
+	const std::string scope_name = effect_scope(effect);
+	const auto effect_defs_it = _preset_preprocessor_definitions.find(scope_name);
+	bool has_definition = false;
+	std::string current_value;
+	if (effect_defs_it != _preset_preprocessor_definitions.end())
+	{
+		if (const auto it = std::find_if(effect_defs_it->second.begin(), effect_defs_it->second.end(),
+				[&definition](const auto &entry) { return entry.first == definition; });
+			it != effect_defs_it->second.end())
+		{
+			has_definition = true;
+			current_value = it->second;
+		}
+	}
+	if (!has_definition)
+	{
+		if (const auto bind_it = effect.definition_bindings.find(variable.name);
+			bind_it != effect.definition_bindings.end() && !bind_it->second.second.empty())
+			current_value = bind_it->second.second;
+		else
+			current_value = default_binding_value(variable);
+	}
+
+	const bool changed = current_value != text;
+	if (changed)
+	{
+		auto &definitions = _preset_preprocessor_definitions[scope_name];
+		const auto it = std::find_if(definitions.begin(), definitions.end(),
+			[&definition](const auto &entry) { return entry.first == definition; });
+		if (it == definitions.end())
+			definitions.emplace_back(definition, text);
+		else
+			it->second = text;
+		if (shortcut_preset != nullptr)
+			shortcut_preset->set(scope_name, "PreprocessorDefinitions", definitions);
+	}
+
+	effect.definition_bindings[variable.name] = { definition, text };
+	if (!changed)
+		return;
+
+#if RESHADE_GUI
+	if (!from_shortcut)
+	{
+		_uniform_binding_updated = variable.effect_index;
+		return;
+	}
+#endif
+	const auto request = std::make_pair(variable.effect_index, size_t(0));
+	if (std::find(_reload_required_effects.begin(), _reload_required_effects.end(), request) == _reload_required_effects.end())
+		_reload_required_effects.push_back(request);
 }
 
 void reshade::runtime::load_current_preset()
@@ -1463,15 +1589,15 @@ void reshade::runtime::load_current_preset()
 
 	for (effect &effect : _effects)
 	{
-		const std::string raw_effect_name = effect.source_file.filename().u8string();
-		std::string effect_name = raw_effect_name + build_postfix(effect, _aurora_feature);
+		const std::string scope_name = effect_scope(effect);
+		std::string effect_name = scope_name + build_postfix(effect, _aurora_feature == 4 ? 4 : 0);
 		if (_aurora_feature == 4)
 		{
 			if (preset.has(effect_name))
 				effect.flair_touched = true;
 			else
 			{
-				effect_name = raw_effect_name;
+				effect_name = scope_name;
 				effect.flair_touched = false;
 			}
 		}
@@ -1484,7 +1610,7 @@ void reshade::runtime::load_current_preset()
 
 			if (variable.supports_toggle_key())
 			{
-				if (!preset.get(raw_effect_name, "Key" + variable.name, variable.toggle_key_data))
+				if (!preset.get(scope_name, "Key" + variable.name, variable.toggle_key_data))
 					std::memset(variable.toggle_key_data, 0, sizeof(variable.toggle_key_data));
 			}
 
@@ -1496,8 +1622,9 @@ void reshade::runtime::load_current_preset()
 
 			// Load uniforms with 'ui_bind' annotated from the section of base flair
 			// However these uniforms will still be saved to all flairs when changing. - To avoid potential compatibility issues(?
-			std::string real_name = variable.annotation_as_string("ui_bind").empty() ? effect_name : raw_effect_name;
-			real_name = preset.has(real_name, variable.name) ? real_name : raw_effect_name;
+			std::string real_name = variable.annotation_as_string("ui_bind").empty() ? effect_name : scope_name;
+			if (_aurora_feature == 4 && !preset.has(real_name, variable.name))
+				real_name = scope_name;
 
 			switch (variable.type.base)
 			{
@@ -1655,20 +1782,18 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 
 		const effect &effect = _effects[effect_index];
 
-		const std::string raw_effect_name = effect.source_file.filename().u8string();
-		const std::string effect_name = (_aurora_feature == 3 || (_aurora_feature == 4 && effect.flair_touched)) ? (raw_effect_name + build_postfix(effect, _aurora_feature)) : raw_effect_name;
-
+		const std::string scope_name = effect_scope(effect);
 		if (!_ui_bind_support)
 		{
-			if (const auto preset_it = _preset_preprocessor_definitions.find(raw_effect_name);
+			if (const auto preset_it = _preset_preprocessor_definitions.find(scope_name);
 				preset_it != _preset_preprocessor_definitions.end() && !preset_it->second.empty())
-				preset.set(raw_effect_name, "PreprocessorDefinitions", preset_it->second);
+				preset.set(scope_name, "PreprocessorDefinitions", preset_it->second);
 			else
-				preset.remove_key(raw_effect_name, "PreprocessorDefinitions");
+				preset.remove_key(scope_name, "PreprocessorDefinitions");
 		}
 		else
 		{
-			if (auto preset_it = _preset_preprocessor_definitions.find(raw_effect_name);
+			if (auto preset_it = _preset_preprocessor_definitions.find(scope_name);
 				preset_it != _preset_preprocessor_definitions.end())
 			{
 				auto pp_with_value { preset_it->second };
@@ -1688,61 +1813,57 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 					if(definition_bind.second.second != "")
 						pp_with_value.insert(pp_with_value.end(), definition_bind.second);
 				if (!pp_with_value.empty())
-					preset.set(raw_effect_name, "PreprocessorDefinitions", pp_with_value);
+					preset.set(scope_name, "PreprocessorDefinitions", pp_with_value);
 				else
-					preset.remove_key(raw_effect_name, "PreprocessorDefinitions");
+					preset.remove_key(scope_name, "PreprocessorDefinitions");
 			}
 		}
 
 		for (const uniform &variable : effect.uniforms)
-		{
-			if (variable.special != special_uniform::none ||
-				variable.annotation_as_uint("nosave"))
-				continue;
-
-			if (variable.supports_toggle_key())
-			{
-				// Save the shortcut key into the preset files
-				if (variable.toggle_key_data[0] != 0)
-					preset.set(raw_effect_name, "Key" + variable.name, variable.toggle_key_data);
-				else
-					preset.remove_key(raw_effect_name, "Key" + variable.name);
-			}
-
-			const unsigned int components = variable.type.components();
-			reshadefx::constant values;
-
-			bool aurora4_broadcast =
-				(_ui_bind_support && _aurora_feature == 4 && !variable.annotation_as_string("ui_bind").empty()) ?
-				true : false;
-			switch (variable.type.base)
-			{
-			case reshadefx::type::t_int:
-				get_uniform_value(variable, values.as_int, components);
-				if (aurora4_broadcast)
-					preset.set(raw_effect_name, variable.name, values.as_int, components);
-				else
-					preset.set(effect_name, variable.name, values.as_int, components);
-				break;
-			case reshadefx::type::t_bool:
-			case reshadefx::type::t_uint:
-				get_uniform_value(variable, values.as_uint, components);
-				if (aurora4_broadcast)
-					preset.set(raw_effect_name, variable.name, values.as_uint, components);
-				else
-					preset.set(effect_name, variable.name, values.as_uint, components);
-				break;
-			case reshadefx::type::t_float:
-				get_uniform_value(variable, values.as_float, components);
-				if (aurora4_broadcast)
-					preset.set(raw_effect_name, variable.name, values.as_float, components);
-				else
-					preset.set(effect_name, variable.name, values.as_float, components);
-				break;
-			}
-		}
+			write_uniform_to_preset(preset, effect, variable);
 	}
 }
+void reshade::runtime::write_uniform_to_preset(ini_file &preset, const effect &effect, const uniform &variable) const
+{
+	const std::string scope_name = effect_scope(effect);
+	const std::string effect_name = (_aurora_feature == 4 && effect.flair_touched) ? scope_name + build_postfix(effect, 4) : scope_name;
+
+	if (variable.special != special_uniform::none ||
+		variable.annotation_as_uint("nosave"))
+		return;
+
+	if (variable.supports_toggle_key())
+	{
+		// Save the shortcut key into the preset files
+		if (variable.toggle_key_data[0] != 0)
+			preset.set(scope_name, "Key" + variable.name, variable.toggle_key_data);
+		else
+			preset.remove_key(scope_name, "Key" + variable.name);
+	}
+
+	const unsigned int components = variable.type.components();
+	reshadefx::constant values;
+
+	const bool broadcast = _ui_bind_support && _aurora_feature == 4 && !variable.annotation_as_string("ui_bind").empty();
+	const std::string &section = broadcast ? scope_name : effect_name;
+	switch (variable.type.base)
+	{
+	case reshadefx::type::t_int:
+		get_uniform_value(variable, values.as_int, components);
+		preset.set(section, variable.name, values.as_int, components);
+		break;
+	case reshadefx::type::t_bool:
+	case reshadefx::type::t_uint:
+		get_uniform_value(variable, values.as_uint, components);
+		preset.set(section, variable.name, values.as_uint, components);
+		break;
+	case reshadefx::type::t_float:
+		get_uniform_value(variable, values.as_float, components);
+		preset.set(section, variable.name, values.as_float, components);
+		break;
+	}
+}
+
 void reshade::runtime::aurora4_clean_preset(ini_file &preset)
 {
 	//ini_file &preset = ini_file::load_cache(_current_preset_path);
@@ -5130,56 +5251,6 @@ void reshade::runtime::reset_uniform_value(uniform &variable)
 		case reshadefx::type::t_float:
 			set_uniform_value(variable, value.as_float, variable.type.components(), i);
 			break;
-		}
-	}
-}
-
-void reshade::runtime::reset_uniform_value(uniform &variable, std::string &bind_value)
-{
-	auto &effect = _effects[variable.effect_index];
-	std::vector<std::pair<std::string, std::string>> *pp_scope = nullptr;
-	std::vector<std::pair<std::string, std::string>>::iterator pp_it;
-	if (variable.special != reshade::special_uniform::none)
-	{
-		std::memset(_effects[variable.effect_index].uniform_data_storage.data() + variable.offset, 0, variable.size);
-		return;
-	}
-	static const reshadefx::constant zero = {};
-
-	// Need to use typed setters, to ensure values are properly forced to floating point in D3D9
-	for (size_t i = 0, array_length = (variable.type.is_array() ? variable.type.array_length : 1); i < array_length; ++i)
-	{
-		const reshadefx::constant &value = variable.has_initializer_value ? variable.type.is_array() ? variable.initializer_value.array_data[i] : variable.initializer_value : zero;
-
-		switch (variable.type.base)
-		{
-			case reshadefx::type::t_int:
-			{
-				set_uniform_value(variable, value.as_int, variable.type.components(), i);
-				if (i == 0)
-					bind_value = std::to_string(value.as_int[0]);
-				break;
-			}
-			case reshadefx::type::t_bool:
-			case reshadefx::type::t_uint:
-			{
-				set_uniform_value(variable, value.as_uint, variable.type.components(), i);
-				if (i == 0)
-					bind_value = std::to_string(value.as_uint[0]);
-				break;
-			}
-			case reshadefx::type::t_float:
-			{
-				set_uniform_value(variable, value.as_float, variable.type.components(), i);
-				if (i == 0)
-					bind_value = std::to_string(value.as_float[0]);
-				break;
-			}
-		}
-		if (i == 0)
-		{
-			get_preprocessor_definition(effect.source_file.filename().u8string(), effect.definition_bindings[variable.name].first, 0b001, pp_scope, pp_it);
-			pp_it->second = bind_value;
 		}
 	}
 }

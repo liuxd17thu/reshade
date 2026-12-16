@@ -178,10 +178,13 @@ namespace reshade
 	private:
 		static void check_for_update();
 
+		std::string effect_scope(const effect &effect) const;
 		std::string build_postfix(const effect &effect, int feature) const;
 		bool check_preset_feature(int feature) const;
 
 		void load_current_preset();
+		void write_uniform_to_preset(class ini_file &preset, const effect &effect, const uniform &variable) const;
+		void save_uniform_edit(uniform &variable, bool from_shortcut);
 		void save_current_preset(class ini_file &preset) const;
 		void aurora4_clean_preset(class ini_file &preset);
 		void detach_current_flair() const;
@@ -221,8 +224,9 @@ namespace reshade
 		void update_texture(texture &texture, uint32_t width, uint32_t height, uint32_t depth, const void *pixels);
 
 		void prune_uniform_bindings(effect &effect);
+		static std::string default_binding_value(const uniform &variable);
+		static bool parse_binding_bool(const char *value);
 		void reset_uniform_value(uniform &variable);
-		void reset_uniform_value(uniform &variable, std::string &ui_bind);
 
 		void get_uniform_value_data(const uniform &variable, uint8_t *data, size_t size, size_t base_index) const;
 		template <typename T>
